@@ -55,8 +55,9 @@ def test_absurd_qty_and_abay():
     m = RestaurantMatcher(TPL.restaurant_names)
     o = parse_message("Бон Пойтахт\nМикс салат 1,5 кг\nМята 200гр", m)
     assert [i.product for i in o.items] == ["mix"] and o.problems
-    o = parse_message("Bon Alisher Navoiy (Abay)\nMiks salat 2 kg", m)
-    assert o.restaurants == [] and o.unknown_restaurants == ["Абай"]
+    for t in ["Bon Alisher Navoiy (Abay)\nMiks salat 2 kg", "Bon Abay\nMiks salat 2 kg", "Бон Абай\nМикс 2 кг"]:
+        o = parse_message(t, m)
+        assert o.restaurant == "Навои" and not o.unknown_restaurants, (t, o)
 
 
 def test_not_orders_ignored():
@@ -74,7 +75,7 @@ def test_quiet_mode_replies_only_on_problems():
     assert s.handle_message(-100, 6, 2, "Бон Пойтахт\nМята 5 пуч", at(11, 14, 4)) is None
     r = s.handle_message(-100, 2, 2, "Бон Пойтахт\nМикс салат 2 кг\nМята", at(11, 14, 5))
     assert r.startswith("⚠️ Пойтахт: не понял") and "Микс салат 2 кг" in r, r
-    assert s.handle_message(-100, 3, 3, "Bon Abay\nMiks salat 2 kg", at(11, 14, 6)).startswith("⚠️ Абай")
+    assert s.handle_message(-100, 3, 3, "Bon Yunusobod\nMiks salat 2 kg", at(11, 14, 6)).startswith("⚠️ Юнусабад")
     assert s.handle_message(-100, 4, 9, "Мята 0.2 кг", at(11, 14, 7)).startswith("⚠️ Не понял, для какой")
     assert s.handle_message(-100, 1, 1, "Бон Беруний\nМикс 4 кг", at(11, 15, 0), edited=True) is None
     assert s.st.batch_orders(s.st.current_batch(at(11, 15, 0)))["Беруний"] == {"mix": 4}
@@ -90,6 +91,16 @@ def test_kg_to_pieces_round_up():
              ("mint", 0.6, 3), ("mint", 0.2, 1), ("mint", 0.4, 2), ("celery", 0.3, 3), ("celery", 0.25, 3)]
     for product, kg, pcs in cases:
         assert to_cell_value(product, kg, "packs") == pcs, (product, kg)
+
+
+def test_fix_by_reply_number():
+    s = make_service(confirm_all=False)
+    s.st.current_batch(at(12, 9, 0))
+    r = s.handle_message(-100, 1, 1, "Бон Глобус\nМикс салат 2,1\nМята 200гр", at(12, 15, 42))
+    assert "Ответьте на это сообщение числом" in r and s.last_pending, r
+    ok = s.handle_fix(s.last_pending, 0.2, 2, 1, at(12, 15, 43))
+    assert ok.startswith("✅ Глобус: Мята — 0,2 кг"), ok
+    assert s.st.batch_orders(s.st.current_batch(at(12, 15, 44)))["Глобус"] == {"mix": 2.1, "mint": 0.2}
 
 
 def test_delivery_dates():

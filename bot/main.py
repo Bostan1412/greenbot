@@ -14,6 +14,7 @@ from telegram.ext import (Application, ChatMemberHandler, CommandHandler, Contex
                           filters)
 
 from .excel import read_template
+from .parser import only_number
 from .service import OrderService, Outgoing
 from .storage import Storage
 
@@ -158,6 +159,14 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     text = msg.text or msg.caption or ""
     is_reply = bool(msg.reply_to_message) and not msg.is_topic_message
+    # ответ числом на вопрос бота («0.2» на «не понял: Мята 200гр»)
+    if is_reply and msg.reply_to_message.from_user and msg.reply_to_message.from_user.id == context.bot.id:
+        value = only_number(text)
+        pending = storage.get_setting(f"fix:{chat.id}:{msg.reply_to_message.message_id}")
+        if value is not None and pending:
+            sent_at = (msg.date.astimezone(TZ) if msg.date else now())
+            await msg.reply_text(service.handle_fix(pending, value, msg.message_id, user.id, sent_at))
+            return
     edited = update.edited_message is not None
     # время самого сообщения: при запуске через Actions сообщения разбираются позже, чем написаны
     sent_at = (msg.edit_date if edited and msg.edit_date else msg.date)
@@ -166,7 +175,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                                    edited=edited, is_reply=is_reply)
     if reply:
         log.info("Ответ в группу: %s", reply.splitlines()[0])   # без имён: логи Actions публичные
-        await msg.reply_text(reply)
+        pending = service.last_pending
+        sent = await msg.reply_text(reply)
+        if pending:
+            storage.set_setting(f"fix:{chat.id}:{sent.message_id}", pending)
 
 
 async def scheduled_tick(context: ContextTypes.DEFAULT_TYPE) -> None:

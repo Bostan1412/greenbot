@@ -56,6 +56,14 @@ PACK_KG = {"mix": 0.3, "iceberg": 0.5, "celery": 0.1, "mint": 0.2}
 # Больше этого на одну позицию — скорее опечатка («мята 200гр»), бот попросит уточнить
 MAX_KG = 50
 
+_ONLY_NUMBER = re.compile(r"^\s*(\d+(?:[.,]\d+)?)\s*\S{0,10}\s*$")
+
+
+def only_number(text: str) -> float | None:
+    """«0.2», «0,5 кг» — сообщение из одного числа (ответ на вопрос бота)."""
+    m = _ONLY_NUMBER.match(translit(text or ""))
+    return round(float(m.group(1).replace(",", ".")), 3) if m else None
+
 _NUM = re.compile(r"(\d+(?:[.,]\d+)?)")
 _DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b")
 
@@ -65,8 +73,8 @@ _DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b")
 # --------------------------------------------------------------------------
 # Кофейни, которые пишут в группу, но которых нет в шаблоне.
 # Если такая кофейня найдена в сообщении, бот ответит, что её нет в шаблоне.
+# (Абай — это Навои, см. RESTAURANT_ALIASES.)
 NOT_IN_TEMPLATE: dict[str, str] = {
-    "Абай": r"\babay",
     "Юнусабад": r"\byunus",
 }
 
@@ -74,7 +82,7 @@ NOT_IN_TEMPLATE: dict[str, str] = {
 # Строки шаблона, которых здесь нет, получат алиас автоматически из своего названия.
 RESTAURANT_ALIASES: dict[str, str] = {
     "Ривера": r"\bri[vw]i?er",
-    "Навои": r"\bnavo|\bnaviy",
+    "Навои": r"\bnavo|\bnaviy|\babay|\babai",   # Абай — это Навои
     "Атлас": r"\batlas",
     "Самарканд Дарвоза": r"samar[kq]and|darvoz",
     "Беруний": r"\bberun",
@@ -131,9 +139,6 @@ class RestaurantMatcher:
         for name, rx in NOT_IN_TEMPLATE.items():
             if re.search(rx, text_tr) and not any(_norm_name(name) == _norm_name(f) for f in found):
                 unknown.append(name)
-        if unknown:
-            # «Bon Alisher Navoiy (Abay)» — это Абай, а не Навои
-            found = [f for f in found if not (f == "Навои" and "Абай" in unknown)]
         return found, unknown
 
 
@@ -154,6 +159,7 @@ class ParsedOrder:
     unknown_restaurants: list[str] = field(default_factory=list)
     items: list[ParsedLine] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)   # строки, которые не удалось понять
+    problem_products: list[str] = field(default_factory=list)   # их позиции (для исправления ответом)
 
     @property
     def restaurant(self) -> str | None:
@@ -184,7 +190,8 @@ def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
     order.restaurants, order.unknown_restaurants = matcher.find(text_tr)
 
     seen: dict[str, ParsedLine] = {}
-    no_qty: list[str] = []      # строки с позицией, но без числа
+    no_qty: list[tuple[str, str]] = []   # строки с позицией, но без числа
+    bad: list[tuple[str, str]] = []      # строки с нереальным количеством
     for raw_line in lines:
         line_tr = translit(raw_line).strip()
         if not line_tr or line_tr.startswith(">"):
@@ -200,16 +207,17 @@ def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
         key, m = hit
         kg, note = _parse_qty(key, line_tr, m.start(), m.end())
         if kg is None:
-            no_qty.append(f"«{raw_line.strip()}» — {note}")
+            no_qty.append((key, f"«{raw_line.strip()}» — {note}"))
             continue
         if kg <= 0 or kg > MAX_KG:
-            order.problems.append(f"«{raw_line.strip()}» — странное количество, укажите в кг")
+            bad.append((key, f"«{raw_line.strip()}» — странное количество, укажите в кг"))
             continue
         seen[key] = ParsedLine(key, kg, raw_line.strip(), note)   # повтор позиции — берём последнюю
     order.items = list(seen.values())
     # строка без числа — проблема только внутри заказа; иначе это разговор («из микс салата вышел…»)
-    if order.items:
-        order.problems = no_qty + order.problems
+    issues = (no_qty if order.items else []) + bad
+    order.problems = [txt for _, txt in issues]
+    order.problem_products = [key for key, _ in issues]
     return order
 
 

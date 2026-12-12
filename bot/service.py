@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
 from .excel import TemplateInfo, build_order_file
-from .parser import PRODUCT_TITLES, RestaurantMatcher, fmt, parse_message, translit
+from .parser import MAX_KG, PRODUCT_TITLES, RestaurantMatcher, fmt, parse_message, translit
 from .storage import Storage
 
 WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
@@ -44,6 +44,7 @@ class OrderService:
         self.unit = unit
         self.tz = tz
         self.matcher = RestaurantMatcher(template.restaurant_names)
+        self.last_pending: str | None = None
 
     # ---------------- расписание ----------------
     def sent_today(self, now: datetime) -> bool:
@@ -84,7 +85,10 @@ class OrderService:
     # ---------------- входящие сообщения ----------------
     def handle_message(self, chat_id: int, message_id: int, user_id: int, text: str,
                        now: datetime, edited: bool = False, is_reply: bool = False) -> str | None:
-        """Возвращает текст ответа менеджеру или None, если сообщение — не заказ."""
+        """Возвращает текст ответа менеджеру или None, если сообщение — не заказ.
+        Если в ответе бот спрашивает про одну позицию, в self.last_pending остаётся
+        «партия|кофейня|позиция» — чтобы менеджер мог ответить на сообщение бота одним числом."""
+        self.last_pending = None
         order = parse_message(text, self.matcher)
 
         prev = self.st.get_message(chat_id, message_id) if edited else None
@@ -130,8 +134,13 @@ class OrderService:
 
         if order.problems:
             accepted = ", ".join(f"{PRODUCT_TITLES[i.product]} {fmt(i.kg)} кг" for i in order.items)
+            if len(order.problem_products) == 1:
+                self.last_pending = f"{batch}|{restaurant}|{order.problem_products[0]}"
+                how = "Ответьте на это сообщение числом в кг (например 0,2)."
+            else:
+                how = "Пришлите эти позиции заново, с количеством в кг."
             return (f"⚠️ {restaurant}: не понял —\n" + "\n".join(order.problems) +
-                    "\nНапишите эту позицию в кг. Остальное принято: " + accepted + ".")
+                    f"\n{how} Остальное принято: " + accepted + ".")
 
         if self.sent_today(now) and not self.confirm_all:
             # опоздал: сегодняшний файл уже ушёл, предупреждаем, куда попадёт заказ
@@ -149,6 +158,17 @@ class OrderService:
         lines.append("")
         lines.append(self._when_text(now))
         return "\n".join(lines)
+
+    def handle_fix(self, pending: str, value: float, message_id: int, user_id: int, now: datetime) -> str:
+        """Ответ числом на вопрос бота: ставим количество в ту позицию, о которой спрашивали."""
+        batch_s, restaurant, product = pending.split("|")
+        batch = int(batch_s)
+        if self.st.is_batch_sent(batch):
+            return "⚠️ Этот заказ уже отправлен поставщику, исправление не попало в файл. Напишите оператору."
+        if value <= 0 or value > MAX_KG:
+            return "⚠️ Странное количество. Напишите число в кг, например 0,2."
+        self.st.upsert_item(batch, restaurant, product, value, message_id, user_id, now)
+        return f"✅ {restaurant}: {PRODUCT_TITLES[product]} — {fmt(value)} кг, принято."
 
     # ---------------- команды оператора ----------------
     def summary_text(self, now: datetime) -> str:
