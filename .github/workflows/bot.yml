@@ -12,6 +12,10 @@ on:
         description: "Короткий проход (~1 мин): забрать сообщения и выйти"
         type: boolean
         default: true
+      reset:
+        description: "Очистить все неотправленные заказы перед запуском"
+        type: boolean
+        default: false
 
 concurrency:
   group: greenbot
@@ -51,6 +55,7 @@ jobs:
           ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
           DB_PATH: state/bot.db
           RUN_MODE: actions
+          RESET: ${{ (github.event_name == 'workflow_dispatch' && inputs.reset) && '1' || '' }}
           RUN_ONCE: ${{ (github.event_name == 'workflow_dispatch' && inputs.once) && '1' || (github.event_name == 'schedule' && github.event.schedule != '0 8 * * 1-6') && '1' || '' }}
         run: python -m bot.main
 

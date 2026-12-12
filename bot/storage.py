@@ -105,6 +105,12 @@ class Storage:
             self.db.commit()
             return cur.rowcount
 
+    def clear_batch(self, batch_id: int) -> int:
+        with self.lock:
+            cur = self.db.execute("DELETE FROM orders WHERE batch_id=?", (batch_id,))
+            self.db.commit()
+            return cur.rowcount
+
     def batch_orders(self, batch_id: int) -> dict[str, dict[str, float]]:
         out: dict[str, dict[str, float]] = {}
         for r in self.db.execute("SELECT restaurant, product, kg FROM orders WHERE batch_id=?", (batch_id,)):

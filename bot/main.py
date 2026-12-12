@@ -42,6 +42,7 @@ RUN_ONCE = os.getenv("RUN_ONCE", "") == "1"
 RUN_MODE = os.getenv("RUN_MODE", "server")
 _sh, _sm = os.getenv("HARD_STOP", "19:30").split(":")
 HARD_STOP = time(int(_sh), int(_sm))          # в режиме actions позже этого времени не работаем
+RESET = os.getenv("RESET", "") == "1"         # очистить неотправленные заказы при запуске
 
 storage = Storage(DB_PATH)
 service = OrderService(storage, read_template(TEMPLATE_PATH), SEND_TIME, unit=TABLE_UNIT, tz=TZ,
@@ -117,8 +118,14 @@ async def send_to_supplier(bot) -> None:
 
 # ---------------------------------------------------------------- обработчики
 async def bind_group(bot, chat_id: int, title: str | None) -> None:
+    previous = group_id()
     storage.set_setting("group_chat_id", str(chat_id))
-    log.info("Привязан к группе")
+    note = ""
+    if previous is not None and previous != chat_id:
+        # переехали в другую группу (например, из тестовой в рабочую) — старые заказы не нужны
+        n = storage.clear_batch(storage.current_batch(now()))
+        note = " Заказы из прежней группы сброшены." if n else ""
+    log.info("Привязан к группе%s", note)
     await bot.send_message(chat_id, "✅ Готово: собираю заказы зелени в этой группе. "
                                     f"Файл поставщику — пн–сб в {SEND_TIME:%H:%M}.")
 
@@ -295,7 +302,9 @@ async def post_init(app: Application) -> None:
         BotCommand("clear", "Удалить заказ кофейни"),
         BotCommand("help", "Как пользоваться"),
     ])
-    storage.current_batch(now())   # открыть партию, если её ещё нет
+    batch = storage.current_batch(now())   # открыть партию, если её ещё нет
+    if RESET:
+        log.info("Сброс: удалено позиций из текущей партии: %s", storage.clear_batch(batch))
     # тик ровно в начале каждой минуты
     t = now()
     app.job_queue.run_repeating(scheduled_tick, interval=60, first=60 - t.second - t.microsecond / 1e6)
