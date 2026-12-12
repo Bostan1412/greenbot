@@ -10,7 +10,8 @@ from zoneinfo import ZoneInfo
 
 from telegram import BotCommand, InputFile, Update
 from telegram.constants import ChatMemberStatus, ChatType
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (Application, ChatMemberHandler, CommandHandler, ContextTypes, MessageHandler,
+                          filters)
 
 from .excel import read_template
 from .service import OrderService, Outgoing
@@ -50,7 +51,7 @@ def group_id() -> int | None:
     if ENV_GROUP_ID:
         return ENV_GROUP_ID
     v = storage.get_setting("group_chat_id")
-    return int(v) if v else None
+    return int(v) if v else None   # "" — отвязан
 
 
 def now() -> datetime:
@@ -94,9 +95,42 @@ async def send_to_supplier(bot) -> None:
 
 
 # ---------------------------------------------------------------- обработчики
+async def bind_group(bot, chat_id: int, title: str | None) -> None:
+    storage.set_setting("group_chat_id", str(chat_id))
+    log.info("Привязан к группе")
+    await bot.send_message(chat_id, "✅ Готово: собираю заказы зелени в этой группе. "
+                                    f"Файл поставщику — пн–сб в {SEND_TIME:%H:%M}.")
+
+
+async def on_my_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Бота добавили в группу (или сделали админом) — привязываемся к ней, если это сделал админ группы."""
+    cm = update.my_chat_member
+    if not cm or cm.chat.type == ChatType.PRIVATE or ENV_GROUP_ID:
+        return
+    was_in = cm.old_chat_member.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR)
+    now_in = cm.new_chat_member.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR)
+    if not now_in:
+        if group_id() == cm.chat.id:
+            storage.set_setting("group_chat_id", "")
+            log.info("Бота убрали из группы — отвязан")
+        return
+    if was_in and group_id() == cm.chat.id:
+        return
+    try:
+        who = await context.bot.get_chat_member(cm.chat.id, cm.from_user.id)
+        is_group_admin = who.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+    except Exception:  # noqa: BLE001
+        is_group_admin = False
+    if is_group_admin or cm.from_user.id in ADMIN_IDS:
+        await bind_group(context.bot, cm.chat.id, cm.chat.title)
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     chat = update.effective_chat
+    if msg and chat and group_id() is None and not ENV_GROUP_ID:
+        # ещё ни к какой группе не привязан — привязываемся к первой, где видим сообщения
+        await bind_group(context.bot, chat.id, chat.title)
     if not msg or not chat or chat.id != group_id():
         return
     user = msg.from_user
@@ -234,6 +268,7 @@ def main() -> None:
     app.add_handler(CommandHandler("preview", cmd_preview))
     app.add_handler(CommandHandler("send", cmd_send))
     app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(ChatMemberHandler(on_my_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(
         filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND
         & (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE),
