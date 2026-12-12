@@ -159,14 +159,27 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     text = msg.text or msg.caption or ""
     is_reply = bool(msg.reply_to_message) and not msg.is_topic_message
-    # ответ числом на вопрос бота («0.2» на «не понял: Мята 200гр»)
-    if is_reply and msg.reply_to_message.from_user and msg.reply_to_message.from_user.id == context.bot.id:
-        value = only_number(text)
-        pending = storage.get_setting(f"fix:{chat.id}:{msg.reply_to_message.message_id}")
-        if value is not None and pending:
+    # ответ числом на вопрос бота («0.2» на «не понял: Мята 200гр»):
+    # через «Ответить» на сообщение бота или просто числом следом от того же человека (в течение часа)
+    value = only_number(text)
+    if value is not None and update.edited_message is None:
+        pending = None
+        if is_reply and msg.reply_to_message.from_user and msg.reply_to_message.from_user.id == context.bot.id:
+            pending = storage.get_setting(f"fix:{chat.id}:{msg.reply_to_message.message_id}")
+        if pending is None:
+            last = storage.get_setting(f"fixuser:{chat.id}:{user.id}")
+            if last:
+                ts, _, p = last.partition("#")
+                if msg.date and msg.date.timestamp() - float(ts) <= 3600:
+                    pending = p
+        if pending:
             sent_at = (msg.date.astimezone(TZ) if msg.date else now())
-            await msg.reply_text(service.handle_fix(pending, value, msg.message_id, user.id, sent_at))
+            answer = service.handle_fix(pending, value, msg.message_id, user.id, sent_at)
+            storage.set_setting(f"fixuser:{chat.id}:{user.id}", "")
+            log.info("Исправление ответом: %s", answer)
+            await msg.reply_text(answer)
             return
+        log.info("Сообщение-число без вопроса бота — пропущено")
     edited = update.edited_message is not None
     # время самого сообщения: при запуске через Actions сообщения разбираются позже, чем написаны
     sent_at = (msg.edit_date if edited and msg.edit_date else msg.date)
@@ -179,6 +192,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         sent = await msg.reply_text(reply)
         if pending:
             storage.set_setting(f"fix:{chat.id}:{sent.message_id}", pending)
+            ts = (msg.date or now()).timestamp()
+            storage.set_setting(f"fixuser:{chat.id}:{user.id}", f"{ts}#{pending}")
 
 
 async def scheduled_tick(context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -97,7 +97,7 @@ def test_fix_by_reply_number():
     s = make_service(confirm_all=False)
     s.st.current_batch(at(12, 9, 0))
     r = s.handle_message(-100, 1, 1, "Бон Глобус\nМикс салат 2,1\nМята 200гр", at(12, 15, 42))
-    assert "Ответьте на это сообщение числом" in r and s.last_pending, r
+    assert "Пришлите количество в кг одним числом" in r and s.last_pending, r
     ok = s.handle_fix(s.last_pending, 0.2, 2, 1, at(12, 15, 43))
     assert ok.startswith("✅ Глобус: Мята — 0,2 кг"), ok
     assert s.st.batch_orders(s.st.current_batch(at(12, 15, 44)))["Глобус"] == {"mix": 2.1, "mint": 0.2}

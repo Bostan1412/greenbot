@@ -136,7 +136,7 @@ class OrderService:
             accepted = ", ".join(f"{PRODUCT_TITLES[i.product]} {fmt(i.kg)} кг" for i in order.items)
             if len(order.problem_products) == 1:
                 self.last_pending = f"{batch}|{restaurant}|{order.problem_products[0]}"
-                how = "Ответьте на это сообщение числом в кг (например 0,2)."
+                how = "Пришлите количество в кг одним числом (например 0,2)."
             else:
                 how = "Пришлите эти позиции заново, с количеством в кг."
             return (f"⚠️ {restaurant}: не понял —\n" + "\n".join(order.problems) +
