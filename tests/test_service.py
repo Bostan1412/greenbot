@@ -35,13 +35,15 @@ def test_parser_variants():
             ("Чехова", {"mix": 9, "mint": 0.8, "celery": 0.2}),
         "Bon Atlas chilonzor\nMiks salat 6kg\nAysberg 4kg": ("Атлас", {"mix": 6, "iceberg": 4}),
         "Бон ТБС\nАйзберк 3кг\nМикс салат\xa0\xa0\xa03.кг\xa0": ("TBC", {"iceberg": 3, "mix": 3}),
-        "Бон Пойтахт\nМикс салат 2 кг\nМята 1 упак": ("Пойтахт", {"mix": 2, "mint": 0.2}),
-        "Bon status\nMiks salat 2kg\nSeldr 2ta": ("Статус", {"mix": 2, "celery": 0.2}),
-        "Бон Самарканд Дарвоза\nмята 200гр": ("Самарканд Дарвоза", {"mint": 0.2}),
+        "Бон Пойтахт\nМикс салат 2 кг\nМята 1 упак": ("Пойтахт", {"mix": 2, "mint": 1}),
+        "Bon status\nMiks salat 2kg\nSeldr 2ta": ("Статус", {"mix": 2, "celery": 2}),
+        "Бон Пойтахт\nМята 5 пуч\nAysberg 3 dona": ("Пойтахт", {"mint": 5, "iceberg": 3}),
+        "Бон Самарканд Дарвоза\nмята 0.200гр": ("Самарканд Дарвоза", {"mint": 0.2}),
         "Bon Riveria\nMiks 0,5\nSilderi 0,2": ("Ривера", {"mix": 0.5, "celery": 0.2}),
         "Bon Magic\nMiks salat 1.2 kg": ("Межик сити", {"mix": 1.2}),
         "Усман Насыр\nКапуста 2 кг": ("Усмон Носир", {"iceberg": 2}),
         "Bon Beruniy\nAyzberk 2,5 kg": ("Беруний", {"iceberg": 2.5}),
+        "Бон ТБС\n2.5-микс салат\n2 кг Айсберг": ("TBC", {"mix": 2.5, "iceberg": 2}),
     }
     for text, (rest, items) in cases.items():
         o = parse_message(text, m)
@@ -49,9 +51,9 @@ def test_parser_variants():
         assert {i.product: i.kg for i in o.items} == items, (text, o.items)
 
 
-def test_bunches_rejected_and_abay():
+def test_absurd_qty_and_abay():
     m = RestaurantMatcher(TPL.restaurant_names)
-    o = parse_message("Бон Пойтахт\nМикс салат 1,5 кг\nМята 5 пуч", m)
+    o = parse_message("Бон Пойтахт\nМикс салат 1,5 кг\nМята 200гр", m)
     assert [i.product for i in o.items] == ["mix"] and o.problems
     o = parse_message("Bon Alisher Navoiy (Abay)\nMiks salat 2 kg", m)
     assert o.restaurants == [] and o.unknown_restaurants == ["Абай"]
@@ -60,7 +62,8 @@ def test_bunches_rejected_and_abay():
 def test_not_orders_ignored():
     s = make_service()
     for t in ["Добрый день !\nРивера\nМежик сити\nЧирчик\n\nВам нужна зелень?",
-              "Можете пожалуйста сказать когда зелень приедет ?", "Qabul"]:
+              "Можете пожалуйста сказать когда зелень приедет ?", "Qabul",
+              "Бон ТБС\nИз микс салата вышел живой червь"]:
         assert s.handle_message(1, 1, 5, t, at(11, 12, 0)) is None
 
 
@@ -68,7 +71,8 @@ def test_quiet_mode_replies_only_on_problems():
     s = make_service(confirm_all=False)
     s.st.current_batch(at(11, 9, 0))
     assert s.handle_message(-100, 1, 1, "Бон Беруний\nМикс 3 кг\nАйсберг 2 кг", at(11, 14, 0)) is None
-    r = s.handle_message(-100, 2, 2, "Бон Пойтахт\nМикс салат 2 кг\nМята 5 пуч", at(11, 14, 5))
+    assert s.handle_message(-100, 6, 2, "Бон Пойтахт\nМята 5 пуч", at(11, 14, 4)) is None
+    r = s.handle_message(-100, 2, 2, "Бон Пойтахт\nМикс салат 2 кг\nМята", at(11, 14, 5))
     assert r.startswith("⚠️ Пойтахт: не понял") and "Микс салат 2 кг" in r, r
     assert s.handle_message(-100, 3, 3, "Bon Abay\nMiks salat 2 kg", at(11, 14, 6)).startswith("⚠️ Абай")
     assert s.handle_message(-100, 4, 9, "Мята 0.2 кг", at(11, 14, 7)).startswith("⚠️ Не понял, для какой")

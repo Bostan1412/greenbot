@@ -1,8 +1,9 @@
 """Разбор текстовых заказов менеджеров из Telegram-группы.
 
-Менеджеры пишут как придётся: кириллицей и латиницей, с опечатками,
-«кг», «гр», «упак», без единиц. Поэтому весь текст сначала переводится
-в латиницу (транслит), и уже по ней ищутся кофейни и позиции.
+Менеджеры пишут как придётся: кириллицей и латиницей, с опечатками.
+Поэтому весь текст сначала переводится в латиницу (транслит), и уже по ней
+ищутся кофейни и позиции. Количество — первое число после позиции, всегда в кг;
+единицы после числа не читаются.
 """
 from __future__ import annotations
 
@@ -52,11 +53,10 @@ PRODUCT_TITLES = {
 # Вес одной упаковки, кг (из шаблона поставщика)
 PACK_KG = {"mix": 0.3, "iceberg": 0.5, "celery": 0.1, "mint": 0.2}
 
+# Больше этого на одну позицию — скорее опечатка («мята 200гр»), бот попросит уточнить
+MAX_KG = 50
+
 _NUM = re.compile(r"(\d+(?:[.,]\d+)?)")
-_UNIT_PACK = re.compile(r"^\s*-?\s*(?:upak|up\b|ta\b|dona|sht|pachk|qadoq)")
-_UNIT_BUNCH = re.compile(r"^\s*-?\s*(?:puch|push|bog|pu4)")
-_UNIT_GRAM = re.compile(r"^\s*-?\s*(?:gr|g\b|gramm)")
-_UNIT_KG = re.compile(r"^\s*-?\s*(?:kg|k\b|kilo)")
 _DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b")
 
 
@@ -145,7 +145,7 @@ class ParsedLine:
     product: str
     kg: float
     raw: str
-    note: str = ""          # например «1 упак → 0,2 кг»
+    note: str = ""
 
 
 @dataclass
@@ -165,25 +165,13 @@ class ParsedOrder:
         return bool(self.items) or bool(self.problems and self.restaurants)
 
 
-def _parse_qty(product: str, line_tr: str, start: int) -> tuple[float | None, str]:
-    """Ищет количество в строке после названия позиции. Возвращает (кг, пояснение)."""
-    rest = line_tr[start:]
-    m = _NUM.search(rest)
+def _parse_qty(product: str, line_tr: str, start: int, end: int) -> tuple[float | None, str]:
+    """Количество — первое число после названия позиции (или перед ним: «2 кг Айсберг»).
+    Всегда в кг; всё, что написано после числа («кг», «гр», «пуч», «шт», «dona»…), не читается."""
+    m = _NUM.search(line_tr[end:]) or _NUM.search(line_tr[:start])
     if not m:
         return None, "не указано количество"
-    value = float(m.group(1).replace(",", "."))
-    after = rest[m.end():]
-    if _UNIT_BUNCH.match(after):
-        return None, "пучки не принимаются — укажите кг"
-    if _UNIT_PACK.match(after):
-        kg = round(value * PACK_KG[product], 3)
-        return kg, f"{fmt(value)} уп → {fmt(kg)} кг"
-    if _UNIT_GRAM.match(after):
-        # «200гр» = 0,2 кг; но «0.400 гр» менеджеры пишут, имея в виду 0,4 кг
-        kg = value / 1000 if value >= 10 else value
-        return round(kg, 3), ""
-    # кг или без единицы — считаем килограммами
-    return round(value, 3), ""
+    return round(float(m.group(1).replace(",", ".")), 3), ""
 
 
 def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
@@ -196,6 +184,7 @@ def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
     order.restaurants, order.unknown_restaurants = matcher.find(text_tr)
 
     seen: dict[str, ParsedLine] = {}
+    no_qty: list[str] = []      # строки с позицией, но без числа
     for raw_line in lines:
         line_tr = translit(raw_line).strip()
         if not line_tr or line_tr.startswith(">"):
@@ -209,15 +198,18 @@ def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
         if not hit or len(line_tr.split()) > 7:   # длинная фраза — это разговор, не позиция
             continue
         key, m = hit
-        kg, note = _parse_qty(key, line_tr, m.end())
+        kg, note = _parse_qty(key, line_tr, m.start(), m.end())
         if kg is None:
-            order.problems.append(f"«{raw_line.strip()}» — {note}")
+            no_qty.append(f"«{raw_line.strip()}» — {note}")
             continue
-        if kg <= 0 or kg > 200:
-            order.problems.append(f"«{raw_line.strip()}» — странное количество")
+        if kg <= 0 or kg > MAX_KG:
+            order.problems.append(f"«{raw_line.strip()}» — странное количество, укажите в кг")
             continue
         seen[key] = ParsedLine(key, kg, raw_line.strip(), note)   # повтор позиции — берём последнюю
     order.items = list(seen.values())
+    # строка без числа — проблема только внутри заказа; иначе это разговор («из микс салата вышел…»)
+    if order.items:
+        order.problems = no_qty + order.problems
     return order
 
 
