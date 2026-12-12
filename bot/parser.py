@@ -65,6 +65,7 @@ def only_number(text: str) -> float | None:
     return round(float(m.group(1).replace(",", ".")), 3) if m else None
 
 _NUM = re.compile(r"(\d+(?:[.,]\d+)?)")
+_GRAMS = re.compile(r"^\s*-?\s*g")   # «гр», «gr», «г», «gramm» (после транслита)
 _DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b")
 
 
@@ -173,11 +174,21 @@ class ParsedOrder:
 
 def _parse_qty(product: str, line_tr: str, start: int, end: int) -> tuple[float | None, str]:
     """Количество — первое число после названия позиции (или перед ним: «2 кг Айсберг»).
-    Всегда в кг; всё, что написано после числа («кг», «гр», «пуч», «шт», «dona»…), не читается."""
-    m = _NUM.search(line_tr[end:]) or _NUM.search(line_tr[:start])
+    Всегда в кг; что написано после числа («кг», «гр», «пуч», «шт», «dona»…), не читается.
+    Исключение: большое число с «гр» — это граммы («250 гр» = 0,25 кг)."""
+    after = line_tr[end:]
+    m = _NUM.search(after)
+    tail = after[m.end():] if m else ""
+    if not m:
+        m = _NUM.search(line_tr[:start])
+        tail = line_tr[:start][m.end():] if m else ""
     if not m:
         return None, "не указано количество"
-    return round(float(m.group(1).replace(",", ".")), 3), ""
+    value = float(m.group(1).replace(",", "."))
+    # единственное исключение: «250 гр», «200gr» — явно граммы (число больше MAX_KG и «г» после него)
+    if value > MAX_KG and _GRAMS.match(tail):
+        value = value / 1000
+    return round(value, 3), ""
 
 
 def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:

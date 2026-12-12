@@ -44,6 +44,7 @@ def test_parser_variants():
         "Усман Насыр\nКапуста 2 кг": ("Усмон Носир", {"iceberg": 2}),
         "Bon Beruniy\nAyzberk 2,5 kg": ("Беруний", {"iceberg": 2.5}),
         "Бон ТБС\n2.5-микс салат\n2 кг Айсберг": ("TBC", {"mix": 2.5, "iceberg": 2}),
+        "Bon Sergeli\nAysberg 250 gr\nYalpiz 200 GR\nSelderey 100г": ("Сергели", {"iceberg": 0.25, "mint": 0.2, "celery": 0.1}),
     }
     for text, (rest, items) in cases.items():
         o = parse_message(text, m)
@@ -53,7 +54,7 @@ def test_parser_variants():
 
 def test_absurd_qty_and_abay():
     m = RestaurantMatcher(TPL.restaurant_names)
-    o = parse_message("Бон Пойтахт\nМикс салат 1,5 кг\nМята 200гр", m)
+    o = parse_message("Бон Пойтахт\nМикс салат 1,5 кг\nМята 200", m)
     assert [i.product for i in o.items] == ["mix"] and o.problems
     for t in ["Bon Alisher Navoiy (Abay)\nMiks salat 2 kg", "Bon Abay\nMiks salat 2 kg", "Бон Абай\nМикс 2 кг"]:
         o = parse_message(t, m)
@@ -96,7 +97,7 @@ def test_kg_to_pieces_round_up():
 def test_fix_by_reply_number():
     s = make_service(confirm_all=False)
     s.st.current_batch(at(12, 9, 0))
-    r = s.handle_message(-100, 1, 1, "Бон Глобус\nМикс салат 2,1\nМята 200гр", at(12, 15, 42))
+    r = s.handle_message(-100, 1, 1, "Бон Глобус\nМикс салат 2,1\nМята 200", at(12, 15, 42))
     assert "Пришлите количество в кг одним числом" in r and s.last_pending, r
     ok = s.handle_fix(s.last_pending, 0.2, 2, 1, at(12, 15, 43))
     assert ok.startswith("✅ Глобус: Мята — 0,2 кг"), ok
