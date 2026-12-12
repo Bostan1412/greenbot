@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 import logging
 import os
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -33,6 +33,13 @@ ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split("
 TEMPLATE_PATH = Path(os.getenv("TEMPLATE_PATH", ROOT / "templates" / "template.xlsx"))
 DB_PATH = Path(os.getenv("DB_PATH", ROOT / "data" / "bot.db"))
 ENV_GROUP_ID = int(os.environ["GROUP_CHAT_ID"]) if os.getenv("GROUP_CHAT_ID") else None
+# Запуск через GitHub Actions: бот не работает вечно, а выключается сам.
+#   RUN_ONCE=1  — короткий проход: забрать накопившиеся сообщения и выйти (~1 мин)
+#   RUN_MODE=actions — работать до отправки поставщику, потом выйти
+RUN_ONCE = os.getenv("RUN_ONCE", "") == "1"
+RUN_MODE = os.getenv("RUN_MODE", "server")
+_sh, _sm = os.getenv("HARD_STOP", "19:30").split(":")
+HARD_STOP = time(int(_sh), int(_sm))          # в режиме actions позже этого времени не работаем
 
 storage = Storage(DB_PATH)
 service = OrderService(storage, read_template(TEMPLATE_PATH), SEND_TIME, unit=TABLE_UNIT, tz=TZ,
@@ -97,8 +104,12 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     text = msg.text or msg.caption or ""
     is_reply = bool(msg.reply_to_message) and not msg.is_topic_message
-    reply = service.handle_message(chat.id, msg.message_id, user.id, text, now(),
-                                   edited=update.edited_message is not None, is_reply=is_reply)
+    edited = update.edited_message is not None
+    # время самого сообщения: при запуске через Actions сообщения разбираются позже, чем написаны
+    sent_at = (msg.edit_date if edited and msg.edit_date else msg.date)
+    sent_at = sent_at.astimezone(TZ) if sent_at else now()
+    reply = service.handle_message(chat.id, msg.message_id, user.id, text, sent_at,
+                                   edited=edited, is_reply=is_reply)
     if reply:
         log.info("%s: %s", user.full_name, reply.splitlines()[0])
         await msg.reply_text(reply)
@@ -111,6 +122,24 @@ async def scheduled_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
             await send_to_supplier(context.bot)
         except Exception:  # noqa: BLE001
             log.exception("Не удалось отправить заказ, повторю через минуту")
+    if RUN_MODE == "actions" and should_stop(now()):
+        log.info("Работа на сегодня закончена, выключаюсь")
+        context.application.stop_running()
+
+
+def should_stop(t: datetime) -> bool:
+    """Режим actions: выключаться через 10 минут после отправки (или в выходной), но не позже HARD_STOP."""
+    if t.time() >= HARD_STOP:
+        return True
+    after_send = datetime.combine(t.date(), SEND_TIME, tzinfo=TZ) + timedelta(minutes=10)
+    if t < after_send:
+        return False
+    return service.sent_today(t) or t.weekday() == 6
+
+
+async def stop_once(context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.info("Короткий проход завершён")
+    context.application.stop_running()
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -189,7 +218,10 @@ async def post_init(app: Application) -> None:
     # тик ровно в начале каждой минуты
     t = now()
     app.job_queue.run_repeating(scheduled_tick, interval=60, first=60 - t.second - t.microsecond / 1e6)
-    log.info("Бот запущен. Группа: %s, отправка %s (пн–сб), единицы: %s",
+    if RUN_ONCE:
+        app.job_queue.run_once(stop_once, 75)
+    log.info("Бот запущен (%s%s). Группа: %s, отправка %s (пн–сб), единицы: %s",
+             RUN_MODE, ", короткий проход" if RUN_ONCE else "",
              group_id(), SEND_TIME.strftime("%H:%M"), TABLE_UNIT)
 
 
