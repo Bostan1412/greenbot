@@ -102,6 +102,11 @@ def test_fix_by_reply_number():
     ok = s.handle_fix(s.last_pending, 0.2, 2, 1, at(12, 15, 43))
     assert ok.startswith("✅ Глобус: Мята — 0,2 кг"), ok
     assert s.st.batch_orders(s.st.current_batch(at(12, 15, 44)))["Глобус"] == {"mix": 2.1, "mint": 0.2}
+    # сообщение только из одной непонятной строки — тоже можно исправить числом
+    r = s.handle_message(-100, 3, 1, "Бон Глобус\nМята 200", at(12, 16, 0))
+    assert s.last_pending and "Остальное" not in r, r
+    s.handle_fix(s.last_pending, 0.3, 4, 1, at(12, 16, 1))
+    assert s.st.batch_orders(s.st.current_batch(at(12, 16, 2)))["Глобус"]["mint"] == 0.3
 
 
 def test_delivery_dates():

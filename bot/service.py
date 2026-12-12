@@ -122,9 +122,6 @@ class OrderService:
                 return ("⚠️ Не понял, для какой кофейни заказ. "
                         "Напишите название в первой строке, например «Бон Беруний».")
 
-        if not order.items:
-            return f"⚠️ {restaurant}: не удалось разобрать заказ.\n" + "\n".join(order.problems)
-
         batch = self.st.current_batch(now)
         for it in order.items:
             self.st.upsert_item(batch, restaurant, it.product, it.kg, message_id, user_id, now)
@@ -134,13 +131,14 @@ class OrderService:
 
         if order.problems:
             accepted = ", ".join(f"{PRODUCT_TITLES[i.product]} {fmt(i.kg)} кг" for i in order.items)
+            accepted = f" Остальное принято: {accepted}." if accepted else ""
             if len(order.problem_products) == 1:
                 self.last_pending = f"{batch}|{restaurant}|{order.problem_products[0]}"
                 how = "Пришлите количество в кг одним числом (например 0,2)."
             else:
                 how = "Пришлите эти позиции заново, с количеством в кг."
             return (f"⚠️ {restaurant}: не понял —\n" + "\n".join(order.problems) +
-                    f"\n{how} Остальное принято: " + accepted + ".")
+                    f"\n{how}{accepted}")
 
         if self.sent_today(now) and not self.confirm_all:
             # опоздал: сегодняшний файл уже ушёл, предупреждаем, куда попадёт заказ
