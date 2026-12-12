@@ -1,0 +1,214 @@
+"""Telegram-бот: собирает заказы зелени из группы и в 17:30 (пн–сб) отправляет Excel поставщику."""
+from __future__ import annotations
+
+import io
+import logging
+import os
+from datetime import datetime, time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from telegram import BotCommand, InputFile, Update
+from telegram.constants import ChatMemberStatus, ChatType
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+from .excel import read_template
+from .service import OrderService, Outgoing
+from .storage import Storage
+
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("greenbot")
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# ---------------------------------------------------------------- настройки
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Tashkent"))
+_h, _m = os.getenv("SEND_TIME", "17:30").split(":")
+SEND_TIME = time(int(_h), int(_m))
+TABLE_UNIT = os.getenv("TABLE_UNIT", "packs")           # packs — штуки (вверх) | kg
+CONFIRM_ALL = os.getenv("CONFIRM_ALL", "0") == "1"   # 1 — подтверждать каждый заказ
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+TEMPLATE_PATH = Path(os.getenv("TEMPLATE_PATH", ROOT / "templates" / "template.xlsx"))
+DB_PATH = Path(os.getenv("DB_PATH", ROOT / "data" / "bot.db"))
+ENV_GROUP_ID = int(os.environ["GROUP_CHAT_ID"]) if os.getenv("GROUP_CHAT_ID") else None
+
+storage = Storage(DB_PATH)
+service = OrderService(storage, read_template(TEMPLATE_PATH), SEND_TIME, unit=TABLE_UNIT, tz=TZ,
+                       confirm_all=CONFIRM_ALL)
+
+
+def group_id() -> int | None:
+    if ENV_GROUP_ID:
+        return ENV_GROUP_ID
+    v = storage.get_setting("group_chat_id")
+    return int(v) if v else None
+
+
+def now() -> datetime:
+    return datetime.now(TZ)
+
+
+async def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    user = update.effective_user
+    if not user:
+        return False
+    if user.id in ADMIN_IDS:
+        return True
+    chat_id = group_id() or (update.effective_chat.id if update.effective_chat.type != ChatType.PRIVATE else None)
+    if chat_id is None:
+        return False
+    try:
+        member = await context.bot.get_chat_member(chat_id, user.id)
+        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def deliver(bot, chat_id: int, out: Outgoing) -> None:
+    if out.content:
+        await bot.send_document(chat_id, document=InputFile(io.BytesIO(out.content), filename=out.filename),
+                                caption=out.caption)
+    else:
+        await bot.send_message(chat_id, out.caption)
+
+
+async def send_to_supplier(bot) -> None:
+    gid = group_id()
+    if gid is None:
+        log.warning("Группа не привязана — отправлять некуда. Выполните /bind в группе.")
+        return
+    t = now()
+    batch, out = service.prepare_send(t)
+    await deliver(bot, gid, out)          # если Telegram упадёт — партия не закроется и отправка повторится
+    service.commit_send(batch, t)
+    log.info("Отправлено поставщику: %s", out.caption)
+
+
+# ---------------------------------------------------------------- обработчики
+async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.id != group_id():
+        return
+    user = msg.from_user
+    if not user or user.is_bot:
+        return
+    text = msg.text or msg.caption or ""
+    is_reply = bool(msg.reply_to_message) and not msg.is_topic_message
+    reply = service.handle_message(chat.id, msg.message_id, user.id, text, now(),
+                                   edited=update.edited_message is not None, is_reply=is_reply)
+    if reply:
+        log.info("%s: %s", user.full_name, reply.splitlines()[0])
+        await msg.reply_text(reply)
+
+
+async def scheduled_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Раз в минуту: пора ли отправлять. Заодно догоняет отправку после перезапуска."""
+    if service.should_send_now(now()):
+        try:
+            await send_to_supplier(context.bot)
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось отправить заказ, повторю через минуту")
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(
+        "Я собираю заказы зелени из группы и пн–сб в "
+        f"{SEND_TIME:%H:%M} отправляю Excel поставщику.\n\n"
+        "Менеджерам: пишите заказ одним сообщением —\n"
+        "Бон Беруний\nМикс салат 3 кг\nАйсберг 2 кг\nМята 0,2 кг\n"
+        "Чтобы исправить — отредактируйте сообщение или пришлите позицию заново.\n\n"
+        "Оператору:\n"
+        "/summary — текущие заказы\n"
+        "/preview — показать файл, не отправляя\n"
+        "/send — отправить поставщику сейчас\n"
+        "/clear Беруний — удалить заказ кофейни\n"
+        "/bind — привязать бота к этой группе\n"
+        "/chatid — показать id чата"
+    )
+
+
+async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(f"chat id: {update.effective_chat.id}")
+
+
+async def cmd_bind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat.type == ChatType.PRIVATE:
+        await update.effective_message.reply_text("Выполните /bind в группе заказов.")
+        return
+    member = await context.bot.get_chat_member(chat.id, update.effective_user.id)
+    if update.effective_user.id not in ADMIN_IDS and member.status not in (
+            ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+        await update.effective_message.reply_text("Привязать бота может только администратор группы.")
+        return
+    if ENV_GROUP_ID and ENV_GROUP_ID != chat.id:
+        await update.effective_message.reply_text("Группа задана в настройках сервера (GROUP_CHAT_ID).")
+        return
+    storage.set_setting("group_chat_id", str(chat.id))
+    await update.effective_message.reply_text("✅ Готово: собираю заказы в этой группе.")
+
+
+async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await is_admin(update, context):
+        return
+    await update.effective_message.reply_text(service.summary_text(now()))
+
+
+async def cmd_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await is_admin(update, context):
+        return
+    out = service.build_preview(now())
+    out.caption = "👀 Предпросмотр (ещё не отправлено): " + out.caption
+    await deliver(context.bot, update.effective_chat.id, out)
+
+
+async def cmd_send(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await is_admin(update, context):
+        return
+    await send_to_supplier(context.bot)
+
+
+async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await is_admin(update, context):
+        return
+    await update.effective_message.reply_text(service.clear(" ".join(context.args), now()))
+
+
+async def post_init(app: Application) -> None:
+    await app.bot.set_my_commands([
+        BotCommand("summary", "Текущие заказы"),
+        BotCommand("preview", "Файл без отправки"),
+        BotCommand("send", "Отправить поставщику сейчас"),
+        BotCommand("clear", "Удалить заказ кофейни"),
+        BotCommand("help", "Как пользоваться"),
+    ])
+    storage.current_batch(now())   # открыть партию, если её ещё нет
+    # тик ровно в начале каждой минуты
+    t = now()
+    app.job_queue.run_repeating(scheduled_tick, interval=60, first=60 - t.second - t.microsecond / 1e6)
+    log.info("Бот запущен. Группа: %s, отправка %s (пн–сб), единицы: %s",
+             group_id(), SEND_TIME.strftime("%H:%M"), TABLE_UNIT)
+
+
+def main() -> None:
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app.add_handler(CommandHandler(["start", "help"], cmd_help))
+    app.add_handler(CommandHandler("chatid", cmd_chatid))
+    app.add_handler(CommandHandler("bind", cmd_bind))
+    app.add_handler(CommandHandler("summary", cmd_summary))
+    app.add_handler(CommandHandler("preview", cmd_preview))
+    app.add_handler(CommandHandler("send", cmd_send))
+    app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(MessageHandler(
+        filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND
+        & (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE),
+        on_message,
+    ))
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
