@@ -111,7 +111,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     reply = service.handle_message(chat.id, msg.message_id, user.id, text, sent_at,
                                    edited=edited, is_reply=is_reply)
     if reply:
-        log.info("%s: %s", user.full_name, reply.splitlines()[0])
+        log.info("Ответ в группу: %s", reply.splitlines()[0])   # без имён: логи Actions публичные
         await msg.reply_text(reply)
 
 
