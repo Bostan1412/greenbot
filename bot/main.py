@@ -59,17 +59,37 @@ def now() -> datetime:
 
 
 async def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Оператор: id в ADMIN_IDS или администратор группы заказов. Иначе — вежливый отказ."""
     user = update.effective_user
     if not user:
         return False
     if user.id in ADMIN_IDS:
         return True
-    chat_id = group_id() or (update.effective_chat.id if update.effective_chat.type != ChatType.PRIVATE else None)
-    if chat_id is None:
+    gid = group_id()
+    if gid is not None:
+        try:
+            member = await context.bot.get_chat_member(gid, user.id)
+            if member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    await update.effective_message.reply_text(
+        "Эта команда только для администраторов группы. "
+        f"Чтобы добавить вас в операторы, впишите ваш id {user.id} в секрет ADMIN_IDS.")
+    return False
+
+
+async def is_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Любой участник группы заказов (для команд, которые ничего не меняют)."""
+    user = update.effective_user
+    gid = group_id()
+    if not user or gid is None:
         return False
+    if user.id in ADMIN_IDS or update.effective_chat.id == gid:
+        return True
     try:
-        member = await context.bot.get_chat_member(chat_id, user.id)
-        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+        member = await context.bot.get_chat_member(gid, user.id)
+        return member.status not in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
     except Exception:  # noqa: BLE001
         return False
 
@@ -215,13 +235,13 @@ async def cmd_bind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await is_admin(update, context):
+    if not await is_member(update, context):
         return
     await update.effective_message.reply_text(service.summary_text(now()))
 
 
 async def cmd_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await is_admin(update, context):
+    if not await is_member(update, context):
         return
     out = service.build_preview(now())
     out.caption = "👀 Предпросмотр (ещё не отправлено): " + out.caption
