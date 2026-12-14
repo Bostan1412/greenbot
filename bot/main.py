@@ -225,6 +225,18 @@ def should_stop(t: datetime) -> bool:
     return service.sent_today(t) or t.weekday() == 6
 
 
+def short_pass_now(t: datetime) -> bool:
+    """Режим actions: когда работать коротким проходом, а не до отправки.
+    GitHub обрывает запуск через 6 часов и запускает расписание с опозданием, поэтому
+    до отправки работаем, только если до неё (плюс 10 минут) меньше 5,5 часа."""
+    if RUN_MODE != "actions":
+        return False
+    if t.weekday() == 6 or service.sent_today(t):
+        return True
+    send_at = datetime.combine(t.date(), SEND_TIME, tzinfo=TZ)
+    return t < send_at + timedelta(minutes=10) - timedelta(hours=5, minutes=30)
+
+
 async def stop_once(context: ContextTypes.DEFAULT_TYPE) -> None:
     log.info("Короткий проход завершён")
     context.application.stop_running()
@@ -308,10 +320,11 @@ async def post_init(app: Application) -> None:
     # тик ровно в начале каждой минуты
     t = now()
     app.job_queue.run_repeating(scheduled_tick, interval=60, first=60 - t.second - t.microsecond / 1e6)
-    if RUN_ONCE:
+    once = RUN_ONCE or short_pass_now(now())
+    if once:
         app.job_queue.run_once(stop_once, 75)
     log.info("Бот запущен (%s%s). Группа: %s, отправка %s (пн–сб), единицы: %s",
-             RUN_MODE, ", короткий проход" if RUN_ONCE else "",
+             RUN_MODE, ", короткий проход" if once else "",
              group_id(), SEND_TIME.strftime("%H:%M"), TABLE_UNIT)
 
 

@@ -3,9 +3,16 @@ name: greenbot
 on:
   schedule:
     # Время в UTC. Ташкент = UTC+5.
-    - cron: "0 8 * * 1-6"    # 13:00 пн–сб: основная работа, отправка поставщику в 17:30, выключение ~17:40
-    - cron: "0 3 * * *"      # 08:00 каждый день: короткий проход, чтобы не потерять сообщения
-    - cron: "0 12 * * 0"     # 17:00 вс: короткий проход (Telegram хранит сообщения для бота только 24 часа)
+    # GitHub часто запускает расписание с опозданием (бывает на часы), поэтому запусков несколько.
+    # Бот сам решает, что делать: до 12:10 и в воскресенье — короткий проход (~1 мин),
+    # с 12:10 — работает до отправки поставщику в 17:30 и выключается в ~17:40;
+    # если файл сегодня уже ушёл — короткий проход. Лишние запуски просто ждут в очереди.
+    - cron: "17 3 * * *"     # 08:17
+    - cron: "17 6 * * *"     # 11:17
+    - cron: "7 8 * * *"      # 13:07
+    - cron: "37 9 * * *"     # 14:37
+    - cron: "7 11 * * *"     # 16:07
+    - cron: "47 11 * * *"    # 16:47
   workflow_dispatch:          # кнопка «Run workflow» для ручного запуска
     inputs:
       once:
@@ -56,7 +63,7 @@ jobs:
           DB_PATH: state/bot.db
           RUN_MODE: actions
           RESET: ${{ (github.event_name == 'workflow_dispatch' && inputs.reset) && '1' || '' }}
-          RUN_ONCE: ${{ (github.event_name == 'workflow_dispatch' && inputs.once) && '1' || (github.event_name == 'schedule' && github.event.schedule != '0 8 * * 1-6') && '1' || '' }}
+          RUN_ONCE: ${{ (github.event_name == 'workflow_dispatch' && inputs.once) && '1' || '' }}
         run: python -m bot.main
 
       - name: Сохранить состояние
