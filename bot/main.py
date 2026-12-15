@@ -8,14 +8,15 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from telegram import BotCommand, InputFile, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.constants import ChatMemberStatus, ChatType
-from telegram.ext import (Application, ChatMemberHandler, CommandHandler, ContextTypes, MessageHandler,
+from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
+                          MessageHandler,
                           filters)
 
 from .excel import read_template
 from .parser import only_number
-from .service import OrderService, Outgoing
+from .service import CLOSE_TIME, OrderService, Outgoing
 from .storage import Storage
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -43,6 +44,7 @@ RUN_MODE = os.getenv("RUN_MODE", "server")
 _sh, _sm = os.getenv("HARD_STOP", "19:30").split(":")
 HARD_STOP = time(int(_sh), int(_sm))          # в режиме actions позже этого времени не работаем
 RESET = os.getenv("RESET", "") == "1"         # очистить неотправленные заказы при запуске
+RUN_STARTED = datetime.now(TZ)
 
 storage = Storage(DB_PATH)
 service = OrderService(storage, read_template(TEMPLATE_PATH), SEND_TIME, unit=TABLE_UNIT, tz=TZ,
@@ -201,10 +203,67 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             storage.set_setting(f"fix:{chat.id}:{sent.message_id}", pending)
             ts = (msg.date or now()).timestamp()
             storage.set_setting(f"fixuser:{chat.id}:{user.id}", f"{ts}#{pending}")
+    if service.ask_now:
+        await ask_questions(context.bot)
+
+
+async def ask_questions(bot) -> None:
+    """Уточнения по пучкам и «0,2 гр»: ответом на сообщение менеджера, с кнопками."""
+    for q in service.questions(now()):
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=data)]
+                                         for label, data in q["buttons"]])
+        try:
+            await bot.send_message(q["chat_id"], q["text"], reply_markup=keyboard,
+                                   reply_to_message_id=q["message_id"], allow_sending_without_reply=True)
+            storage.mark_nuance(q["id"], asked=True)
+            log.info("Уточнение: %s", q["text"].split("«")[0])
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось задать уточнение")
+
+
+async def evening_check(bot) -> None:
+    """17:00: список филиалов без заказа и уточнения по пучкам/граммам."""
+    gid = group_id()
+    if gid is None:
+        return
+    t = now()
+    service.mark_evening_done(t)
+    text = service.no_order_text(t)
+    if text:
+        await bot.send_message(gid, text)
+        log.info("Нет заказа: отправлен список")
+    await ask_questions(bot)
+
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Нажата кнопка под уточнением."""
+    q = update.callback_query
+    try:
+        _, nid, choice = q.data.split(":")
+        text, pending = service.resolve_nuance(int(nid), choice, now())
+    except Exception:  # noqa: BLE001
+        log.exception("Кнопка")
+        await q.answer("Не получилось, напишите оператору.")
+        return
+    if pending and q.message:
+        ts = now().timestamp()
+        storage.set_setting(f"fixuser:{q.message.chat.id}:{q.from_user.id}", f"{ts}#{pending}")
+        storage.set_setting(f"fix:{q.message.chat.id}:{q.message.message_id}", pending)
+    await q.answer()
+    try:
+        await q.edit_message_text(text)
+    except Exception:  # noqa: BLE001
+        pass
+    log.info("Кнопка: %s", text.split("—")[0])
 
 
 async def scheduled_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Раз в минуту: пора ли отправлять. Заодно догоняет отправку после перезапуска."""
+    """Раз в минуту: 17:00 — уточнения и «Нет заказа»; 17:30 — отправка (догоняет после перезапуска)."""
+    if service.evening_due(now()):
+        try:
+            await evening_check(context.bot)
+        except Exception:  # noqa: BLE001
+            log.exception("Вечерняя проверка не удалась")
     if service.should_send_now(now()):
         try:
             await send_to_supplier(context.bot)
@@ -216,11 +275,11 @@ async def scheduled_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def should_stop(t: datetime) -> bool:
-    """Режим actions: выключаться через 10 минут после отправки (или в выходной), но не позже HARD_STOP."""
-    if t.time() >= HARD_STOP:
+    """Режим actions: выключаться в 18:00 (после отправки или в воскресенье), не позже HARD_STOP
+    и не позже чем через 5 ч 50 мин после старта (GitHub обрывает запуск через 6 часов)."""
+    if t.time() >= HARD_STOP or t - RUN_STARTED >= timedelta(hours=5, minutes=50):
         return True
-    after_send = datetime.combine(t.date(), SEND_TIME, tzinfo=TZ) + timedelta(minutes=10)
-    if t < after_send:
+    if t.time() < CLOSE_TIME:
         return False
     return service.sent_today(t) or t.weekday() == 6
 
@@ -231,7 +290,7 @@ def short_pass_now(t: datetime) -> bool:
     до отправки работаем, только если до неё (плюс 10 минут) не больше 5 ч 50 мин (с 11:50)."""
     if RUN_MODE != "actions":
         return False
-    if t.weekday() == 6 or service.sent_today(t):
+    if t.weekday() == 6 or service.sent_today(t) or t.time() >= CLOSE_TIME:
         return True
     send_at = datetime.combine(t.date(), SEND_TIME, tzinfo=TZ)
     return t < send_at + timedelta(minutes=10) - timedelta(hours=5, minutes=50)
@@ -338,6 +397,7 @@ def main() -> None:
     app.add_handler(CommandHandler("send", cmd_send))
     app.add_handler(CommandHandler("clear", cmd_clear))
     app.add_handler(ChatMemberHandler(on_my_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^nz:"))
     app.add_handler(MessageHandler(
         filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND
         & (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE),

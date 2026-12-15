@@ -66,6 +66,9 @@ def only_number(text: str) -> float | None:
 
 _NUM = re.compile(r"(\d+(?:[.,]\d+)?)")
 _GRAMS = re.compile(r"^\s*-?\s*g")   # «гр», «gr», «г», «gramm» (после транслита)
+# пучки и штуки: «пучок», «пуч», «puchok», «шт», «sht», «2ta», «dona» — 1 пучок = BUNCH_KG
+_BUNCH = re.compile(r"^\s*-?\s*(?:puch|push|pu4|bog'?|sht|dona|ta\b)")
+BUNCH_KG = 0.2
 _DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b")
 
 
@@ -152,6 +155,8 @@ class ParsedLine:
     kg: float
     raw: str
     note: str = ""
+    nuance: str | None = None     # "bunch" (пучки/штуки) или "gram" («0,2 гр») — бот уточнит в 17:00
+    alt_kg: float | None = None   # другое возможное прочтение (для кнопки)
 
 
 @dataclass
@@ -172,10 +177,13 @@ class ParsedOrder:
         return bool(self.items) or bool(self.problems and self.restaurants)
 
 
-def _parse_qty(product: str, line_tr: str, start: int, end: int) -> tuple[float | None, str]:
+def _parse_qty(product: str, line_tr: str, start: int, end: int):
     """Количество — первое число после названия позиции (или перед ним: «2 кг Айсберг»).
-    Всегда в кг; что написано после числа («кг», «гр», «пуч», «шт», «dona»…), не читается.
-    Исключение: большое число с «гр» — это граммы («250 гр» = 0,25 кг)."""
+    Возвращает (кг, пояснение, нюанс, другое_прочтение).
+    - «кг» или без единицы — килограммы;
+    - «пучок / пуч / шт / sht / 2ta / dona» — пучки по 0,2 кг (нюанс «bunch», бот уточнит);
+    - «0,2 гр» (маленькое число с «гр») — килограммы (нюанс «gram», бот уточнит);
+    - «250 гр» (число больше MAX_KG с «гр») — граммы, 0,25 кг."""
     after = line_tr[end:]
     m = _NUM.search(after)
     tail = after[m.end():] if m else ""
@@ -183,12 +191,15 @@ def _parse_qty(product: str, line_tr: str, start: int, end: int) -> tuple[float 
         m = _NUM.search(line_tr[:start])
         tail = line_tr[:start][m.end():] if m else ""
     if not m:
-        return None, "не указано количество"
+        return None, "не указано количество", None, None
     value = float(m.group(1).replace(",", "."))
-    # единственное исключение: «250 гр», «200gr» — явно граммы (число больше MAX_KG и «г» после него)
-    if value > MAX_KG and _GRAMS.match(tail):
-        value = value / 1000
-    return round(value, 3), ""
+    if _BUNCH.match(tail):
+        return round(value * BUNCH_KG, 3), "", "bunch", round(value, 3)
+    if _GRAMS.match(tail):
+        if value > MAX_KG:
+            return round(value / 1000, 3), "", None, None
+        return round(value, 3), "", "gram", None
+    return round(value, 3), "", None, None
 
 
 def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
@@ -216,14 +227,14 @@ def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
         if not hit or len(line_tr.split()) > 7:   # длинная фраза — это разговор, не позиция
             continue
         key, m = hit
-        kg, note = _parse_qty(key, line_tr, m.start(), m.end())
+        kg, note, nuance, alt = _parse_qty(key, line_tr, m.start(), m.end())
         if kg is None:
             no_qty.append((key, f"«{raw_line.strip()}» — {note}"))
             continue
         if kg <= 0 or kg > MAX_KG:
             bad.append((key, f"«{raw_line.strip()}» — странное количество, укажите в кг"))
             continue
-        seen[key] = ParsedLine(key, kg, raw_line.strip(), note)   # повтор позиции — берём последнюю
+        seen[key] = ParsedLine(key, kg, raw_line.strip(), note, nuance, alt)   # повтор позиции — берём последнюю
     order.items = list(seen.values())
     # строка без числа — проблема только внутри заказа; иначе это разговор («из микс салата вышел…»)
     issues = (no_qty if order.items else []) + bad

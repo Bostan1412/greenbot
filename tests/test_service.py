@@ -36,8 +36,9 @@ def test_parser_variants():
         "Bon Atlas chilonzor\nMiks salat 6kg\nAysberg 4kg": ("Атлас", {"mix": 6, "iceberg": 4}),
         "Бон ТБС\nАйзберк 3кг\nМикс салат\xa0\xa0\xa03.кг\xa0": ("TBC", {"iceberg": 3, "mix": 3}),
         "Бон Пойтахт\nМикс салат 2 кг\nМята 1 упак": ("Пойтахт", {"mix": 2, "mint": 1}),
-        "Bon status\nMiks salat 2kg\nSeldr 2ta": ("Статус", {"mix": 2, "celery": 2}),
-        "Бон Пойтахт\nМята 5 пуч\nAysberg 3 dona": ("Пойтахт", {"mint": 5, "iceberg": 3}),
+        "Bon status\nMiks salat 2kg\nSeldr 2ta": ("Статус", {"mix": 2, "celery": 0.4}),
+        "Бон Пойтахт\nМята 5 пуч\nAysberg 3 dona": ("Пойтахт", {"mint": 1, "iceberg": 0.6}),
+        "Bon status\nMyata 3 puchok\nSeldr 2 sht": ("Статус", {"mint": 0.6, "celery": 0.4}),
         "Бон Самарканд Дарвоза\nмята 0.200гр": ("Самарканд Дарвоза", {"mint": 0.2}),
         "Bon Riveria\nMiks 0,5\nSilderi 0,2": ("Ривера", {"mix": 0.5, "celery": 0.2}),
         "Bon Magic\nMiks salat 1.2 kg": ("Межик сити", {"mix": 1.2}),
@@ -73,7 +74,7 @@ def test_quiet_mode_replies_only_on_problems():
     s = make_service(confirm_all=False)
     s.st.current_batch(at(11, 9, 0))
     assert s.handle_message(-100, 1, 1, "Бон Беруний\nМикс 3 кг\nАйсберг 2 кг", at(11, 14, 0)) is None
-    assert s.handle_message(-100, 6, 2, "Бон Пойтахт\nМята 5 пуч", at(11, 14, 4)) is None
+    assert s.handle_message(-100, 6, 2, "Бон Пойтахт\nМята 5 пуч", at(11, 14, 4)) is None   # спросит в 17:00
     r = s.handle_message(-100, 2, 2, "Бон Пойтахт\nМикс салат 2 кг\nМята", at(11, 14, 5))
     assert r.startswith("⚠️ Пойтахт: не понял") and "Микс салат 2 кг" in r, r
     assert s.handle_message(-100, 3, 3, "Bon Yunusobod\nMiks salat 2 kg", at(11, 14, 6)).startswith("⚠️ Юнусабад")
@@ -82,7 +83,8 @@ def test_quiet_mode_replies_only_on_problems():
     assert s.st.batch_orders(s.st.current_batch(at(11, 15, 0)))["Беруний"] == {"mix": 4}
     s.send_batch(at(11, 17, 30))
     r = s.handle_message(-100, 5, 1, "Бон Беруний\nМикс 3 кг", at(11, 17, 45))
-    assert r.startswith("⏰ Беруний") and "сб 12.12" in r, r
+    assert r.startswith("⛔ Беруний: Заказ уже сформирован, вы не успели"), r
+    assert "Беруний" not in str(s.st.batch_orders(s.st.current_batch(at(11, 17, 46))))
 
 
 def test_kg_to_pieces_round_up():
@@ -107,6 +109,41 @@ def test_fix_by_reply_number():
     assert s.last_pending and "Остальное" not in r, r
     s.handle_fix(s.last_pending, 0.3, 4, 1, at(12, 16, 1))
     assert s.st.batch_orders(s.st.current_batch(at(12, 16, 2)))["Глобус"]["mint"] == 0.3
+
+
+def test_evening_questions_and_no_order():
+    s = make_service(confirm_all=False)
+    s.st.current_batch(at(14, 9, 0))
+    assert s.handle_message(-100, 1, 1, "Бон Пойтахт\nМикс 2 кг\nМята 5 пуч", at(14, 12, 0)) is None
+    assert s.handle_message(-100, 2, 2, "Бон Чехова\nМята - 0.400 гр\nСельдерей 0,2", at(14, 13, 0)) is None
+    orders = s.st.batch_orders(s.st.current_batch(at(14, 13, 1)))
+    assert orders["Пойтахт"]["mint"] == 1.0 and orders["Чехова"]["mint"] == 0.4   # по правилу
+    assert not s.evening_due(at(14, 16, 59)) and s.evening_due(at(14, 17, 0))
+    no = s.no_order_text(at(14, 17, 0))
+    assert no.startswith("⏰ Нет заказа: Ривера, Навои") and "Пойтахт" not in no and no.endswith("Когда ожидать?")
+    qs = s.questions(at(14, 17, 0))
+    assert len(qs) == 2 and qs[0]["message_id"] == 1, qs
+    assert "5 пучк. по 0,2 кг = 1 кг" in qs[0]["text"] and len(qs[0]["buttons"]) == 3
+    s.mark_evening_done(at(14, 17, 0))
+    for q in qs:
+        s.st.mark_nuance(q["id"], asked=True)
+    assert not s.evening_due(at(14, 17, 5)) and s.questions(at(14, 17, 5)) == []
+    # менеджер выбрал «5 кг»
+    text, _ = s.resolve_nuance(qs[0]["id"], "a", at(14, 17, 10))
+    assert text == "✅ Пойтахт: Мята — 5 кг, принято.", text
+    # «Другое» по Чехова → число
+    text, pending = s.resolve_nuance(qs[1]["id"], "o", at(14, 17, 11))
+    assert pending and "пришлите количество" in text
+    assert s.handle_fix(pending, 0.6, 50, 2, at(14, 17, 12)).startswith("✅ Чехова: Мята — 0,6")
+    orders = s.st.batch_orders(s.st.current_batch(at(14, 17, 13)))
+    assert orders["Пойтахт"]["mint"] == 5 and orders["Чехова"]["mint"] == 0.6
+    # нюанс после 17:00 — спросить сразу
+    s.handle_message(-100, 3, 3, "Бон Беруний\nМята 2 шт", at(14, 17, 15))
+    assert s.ask_now and len(s.questions(at(14, 17, 15))) == 1
+    # после отправки кнопки и числа уже не меняют файл
+    s.send_batch(at(14, 17, 30))
+    text, _ = s.resolve_nuance(s.questions(at(14, 17, 15))[0]["id"] if s.questions(at(14, 17, 15)) else qs[0]["id"], "r", at(14, 17, 31))
+    assert "уже отправлен" in text, text
 
 
 def test_delivery_dates():
@@ -148,10 +185,12 @@ def test_full_day_and_file():
     # формулы поставщика на месте
     assert ws["C20"].value == "=SUM(C4:C19)" and ws["E26"].value == "=C26*D26"
 
-    # после отправки заказ уходит в следующую партию (сб → на понедельник)
-    r = s.handle_message(-100, 99, 1, "Усман Насыр\nМикс салат 1 кг", at(11, 18, 0))
-    assert "сб 12.12 в 17:30" in r and "14.12" in r, r
-    assert s.summary_text(at(11, 18, 1)).count("•") == 1
+    # после отправки — «не успели», после 18:00 — не обрабатывается, на следующий день — принимается
+    assert "не успели" in s.handle_message(-100, 98, 1, "Усман Насыр\nМикс салат 1 кг", at(11, 17, 50))
+    assert s.handle_message(-100, 99, 1, "Усман Насыр\nМикс салат 1 кг", at(11, 18, 0)) is None
+    r = s.handle_message(-100, 100, 1, "Усман Насыр\nМикс салат 1 кг", at(12, 9, 0))
+    assert "сегодня в 17:30" in r and "14.12" in r, r
+    assert s.summary_text(at(12, 9, 1)).count("•") == 1
 
 
 def test_edit_and_sender_fallback():
@@ -176,8 +215,9 @@ def test_first_start_in_evening_does_not_send_empty():
 def test_no_sunday_send_and_packs_mode():
     s = make_service(unit="packs")
     assert not s.should_send_now(at(13, 17, 30))           # воскресенье
-    r = s.handle_message(-100, 1, 1, "Бон Статус\nМикс 1 кг", at(13, 12, 0))
-    assert "пн 14.12" in r, r
+    assert s.handle_message(-100, 2, 1, "Бон Статус\nМикс 1 кг", at(13, 12, 0)).startswith("⛔ В воскресенье")
+    r = s.handle_message(-100, 1, 1, "Бон Статус\nМикс 1 кг", at(14, 9, 0))
+    assert "сегодня" in r, r
     out = s.send_batch(at(14, 17, 30))
     path = Path(tempfile.mkdtemp()) / "x.xlsx"
     path.write_bytes(out.content)

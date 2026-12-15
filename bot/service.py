@@ -9,6 +9,11 @@ from .parser import MAX_KG, PRODUCT_TITLES, RestaurantMatcher, fmt, parse_messag
 from .storage import Storage
 
 WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+EVENING_CHECK = time(17, 0)   # уточнения по пучкам/граммам и список «Нет заказа»
+CLOSE_TIME = time(18, 0)      # после этого сообщения не обрабатываются
+
+SUNDAY_TEXT = "⛔ В воскресенье заказы не принимаются. Оформите заказ в понедельник."
+LATE_TEXT = "⛔ {who}Заказ уже сформирован, вы не успели. Оформите свой заказ на завтра повторно."
 PRODUCT_ORDER = ["mix", "iceberg", "celery", "mint"]
 
 
@@ -45,6 +50,7 @@ class OrderService:
         self.tz = tz
         self.matcher = RestaurantMatcher(template.restaurant_names)
         self.last_pending: str | None = None
+        self.ask_now = False
 
     # ---------------- расписание ----------------
     def sent_today(self, now: datetime) -> bool:
@@ -89,7 +95,19 @@ class OrderService:
         Если в ответе бот спрашивает про одну позицию, в self.last_pending остаётся
         «партия|кофейня|позиция» — чтобы менеджер мог ответить на сообщение бота одним числом."""
         self.last_pending = None
+        self.ask_now = False
         order = parse_message(text, self.matcher)
+
+        # окна приёма: в воскресенье — отказ; после 17:30 — «не успели»; после 18:00 — не обрабатываем
+        if now.weekday() == 6:
+            return SUNDAY_TEXT if order.is_order else None
+        if now.time() >= CLOSE_TIME:
+            return None
+        if now.time() >= self.send_time:
+            if not order.is_order:
+                return None
+            who = f"{order.restaurant}: " if order.restaurant else ""
+            return LATE_TEXT.format(who=who)
 
         prev = self.st.get_message(chat_id, message_id) if edited else None
         if edited and prev is not None:
@@ -125,6 +143,14 @@ class OrderService:
         batch = self.st.current_batch(now)
         for it in order.items:
             self.st.upsert_item(batch, restaurant, it.product, it.kg, message_id, user_id, now)
+            if it.nuance:
+                # пучки / «0,2 гр»: в файл идёт значение по правилу, а в 17:00 бот уточнит
+                self.st.add_nuance(batch, chat_id, message_id, user_id, restaurant, it.product, it.raw,
+                                   it.nuance, it.kg, it.alt_kg)
+                if self.evening_done(now):
+                    self.ask_now = True       # 17:00 уже прошло — спросить сразу
+            else:
+                self.st.drop_nuance(batch, restaurant, it.product)
         self.st.remember_message(chat_id, message_id, batch, restaurant)
         if not guessed:
             self.st.set_sender(user_id, restaurant)
@@ -140,10 +166,6 @@ class OrderService:
             return (f"⚠️ {restaurant}: не понял —\n" + "\n".join(order.problems) +
                     f"\n{how}{accepted}")
 
-        if self.sent_today(now) and not self.confirm_all:
-            # опоздал: сегодняшний файл уже ушёл, предупреждаем, куда попадёт заказ
-            return f"⏰ {restaurant}: сегодняшний заказ уже отправлен поставщику.\n" + self._when_text(now)
-
         if not self.confirm_all:
             return None
 
@@ -157,6 +179,59 @@ class OrderService:
         lines.append(self._when_text(now))
         return "\n".join(lines)
 
+    # ---------------- 17:00: уточнения и «Нет заказа» ----------------
+    def evening_done(self, now: datetime) -> bool:
+        return self.st.get_setting("evening_done") == now.date().isoformat()
+
+    def evening_due(self, now: datetime) -> bool:
+        return (now.weekday() != 6 and EVENING_CHECK <= now.time() < self.send_time
+                and not self.evening_done(now))
+
+    def mark_evening_done(self, now: datetime) -> None:
+        self.st.set_setting("evening_done", now.date().isoformat())
+
+    def no_order_text(self, now: datetime) -> str | None:
+        orders = self.st.batch_orders(self.st.current_batch(now))
+        missing = [r for r in self.tpl.restaurant_names if r not in orders]
+        if not missing:
+            return None
+        return "⏰ Нет заказа: " + ", ".join(m.strip() for m in missing) + ". Когда ожидать?"
+
+    def questions(self, now: datetime) -> list[dict]:
+        """Неуточнённые пучки/граммы текущей партии: текст вопроса и кнопки."""
+        out = []
+        for n in self.st.unasked_nuances(self.st.current_batch(now)):
+            title = PRODUCT_TITLES[n["product"]]
+            if n["kind"] == "bunch":
+                count = n["alt_kg"]
+                text = (f"❓ {n['restaurant']}: «{n['raw']}» — это {fmt(count)} пучк. по 0,2 кг = "
+                        f"{fmt(n['rule_kg'])} кг?")
+                buttons = [(f"✅ {fmt(n['rule_kg'])} кг ({fmt(count)} пучк.)", f"nz:{n['id']}:r"),
+                           (f"{fmt(count)} кг", f"nz:{n['id']}:a")]
+            else:
+                text = f"❓ {n['restaurant']}: «{n['raw']}» — это {fmt(n['rule_kg'])} кг {title.lower()}?"
+                buttons = [(f"✅ {fmt(n['rule_kg'])} кг", f"nz:{n['id']}:r")]
+            buttons.append(("✏️ Другое количество", f"nz:{n['id']}:o"))
+            out.append({"id": n["id"], "chat_id": n["chat_id"], "message_id": n["message_id"],
+                        "text": text, "buttons": buttons})
+        return out
+
+    def resolve_nuance(self, nuance_id: int, choice: str, now: datetime) -> tuple[str, str | None]:
+        """Нажата кнопка под вопросом. Возвращает (новый текст сообщения, pending для «Другое»)."""
+        n = self.st.get_nuance(nuance_id)
+        if n is None:
+            return "Вопрос устарел.", None
+        title = PRODUCT_TITLES[n["product"]]
+        if self.st.is_batch_sent(n["batch_id"]):
+            return f"⚠️ {n['restaurant']}: заказ уже отправлен поставщику, изменить нельзя.", None
+        if choice == "o":
+            return (f"✏️ {n['restaurant']}: «{n['raw']}» — пришлите количество {title.lower()} в кг "
+                    "одним числом (например 0,4).", f"{n['batch_id']}|{n['restaurant']}|{n['product']}")
+        kg = n["rule_kg"] if choice == "r" or n["alt_kg"] is None else n["alt_kg"]
+        self.st.upsert_item(n["batch_id"], n["restaurant"], n["product"], kg, n["message_id"], n["user_id"], now)
+        self.st.mark_nuance(nuance_id, resolved=True)
+        return f"✅ {n['restaurant']}: {title} — {fmt(kg)} кг, принято.", None
+
     def handle_fix(self, pending: str, value: float, message_id: int, user_id: int, now: datetime) -> str:
         """Ответ числом на вопрос бота: ставим количество в ту позицию, о которой спрашивали."""
         batch_s, restaurant, product = pending.split("|")
@@ -165,7 +240,10 @@ class OrderService:
             return "⚠️ Этот заказ уже отправлен поставщику, исправление не попало в файл. Напишите оператору."
         if value <= 0 or value > MAX_KG:
             return "⚠️ Странное количество. Напишите число в кг, например 0,2."
+        if now.weekday() == 6 or now.time() >= self.send_time:
+            return LATE_TEXT.format(who=f"{restaurant}: ")
         self.st.upsert_item(batch, restaurant, product, value, message_id, user_id, now)
+        self.st.drop_nuance(batch, restaurant, product)
         return f"✅ {restaurant}: {PRODUCT_TITLES[product]} — {fmt(value)} кг, принято."
 
     # ---------------- команды оператора ----------------
