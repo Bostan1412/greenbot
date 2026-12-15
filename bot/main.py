@@ -228,13 +228,13 @@ def should_stop(t: datetime) -> bool:
 def short_pass_now(t: datetime) -> bool:
     """Режим actions: когда работать коротким проходом, а не до отправки.
     GitHub обрывает запуск через 6 часов и запускает расписание с опозданием, поэтому
-    до отправки работаем, только если до неё (плюс 10 минут) меньше 5,5 часа."""
+    до отправки работаем, только если до неё (плюс 10 минут) не больше 5 ч 50 мин (с 11:50)."""
     if RUN_MODE != "actions":
         return False
     if t.weekday() == 6 or service.sent_today(t):
         return True
     send_at = datetime.combine(t.date(), SEND_TIME, tzinfo=TZ)
-    return t < send_at + timedelta(minutes=10) - timedelta(hours=5, minutes=30)
+    return t < send_at + timedelta(minutes=10) - timedelta(hours=5, minutes=50)
 
 
 async def stop_once(context: ContextTypes.DEFAULT_TYPE) -> None:
