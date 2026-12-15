@@ -9,8 +9,11 @@ from .parser import MAX_KG, PRODUCT_TITLES, RestaurantMatcher, fmt, parse_messag
 from .storage import Storage
 
 WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
-EVENING_CHECK = time(17, 0)   # уточнения по пучкам/граммам и список «Нет заказа»
-CLOSE_TIME = time(18, 0)      # после этого сообщения не обрабатываются
+# Распорядок дня (пн–пт). В субботу у поставщика короткий день: всё на 30 минут раньше
+# (уточнения 16:30, файл 17:00, приём закрыт 17:30).
+EVENING_BEFORE = timedelta(minutes=30)   # за сколько до отправки: уточнения и «Нет заказа»
+CLOSE_AFTER = timedelta(minutes=30)      # через сколько после отправки сообщения не обрабатываются
+SATURDAY_SEND = time(17, 0)
 
 SUNDAY_TEXT = "⛔ В воскресенье заказы не принимаются. Оформите заказ в понедельник."
 LATE_TEXT = "⛔ {who}Заказ уже сформирован, вы не успели. Оформите свой заказ на завтра повторно."
@@ -53,6 +56,19 @@ class OrderService:
         self.ask_now = False
 
     # ---------------- расписание ----------------
+    def send_time_for(self, day: date) -> time:
+        """Время отправки поставщику в этот день (в субботу — раньше)."""
+        return SATURDAY_SEND if day.weekday() == 5 else self.send_time
+
+    def _shift(self, day: date, delta: timedelta) -> time:
+        return (datetime.combine(day, self.send_time_for(day)) + delta).time()
+
+    def evening_time(self, day: date) -> time:
+        return self._shift(day, -EVENING_BEFORE)
+
+    def close_time(self, day: date) -> time:
+        return self._shift(day, CLOSE_AFTER)
+
     def sent_today(self, now: datetime) -> bool:
         last = self.st.last_sent_at()
         return bool(last and last.date() == now.date())
@@ -64,7 +80,7 @@ class OrderService:
             day = d + timedelta(days=i)
             if day.weekday() == 6:      # воскресенье — поставщик не работает
                 continue
-            at = datetime.combine(day, self.send_time, tzinfo=now.tzinfo)
+            at = datetime.combine(day, self.send_time_for(day), tzinfo=now.tzinfo)
             if i == 0 and (now >= at or self.sent_today(now)):
                 continue
             return at
@@ -74,7 +90,7 @@ class OrderService:
         """Для плановой отправки и для догоняющей после перезапуска."""
         if now.weekday() == 6 or self.sent_today(now):
             return False
-        at = datetime.combine(now.date(), self.send_time, tzinfo=now.tzinfo)
+        at = datetime.combine(now.date(), self.send_time_for(now.date()), tzinfo=now.tzinfo)
         if not (at <= now <= at + timedelta(hours=3)):
             return False
         # партия должна быть открыта до времени отправки: иначе это первый запуск бота
@@ -101,9 +117,9 @@ class OrderService:
         # окна приёма: в воскресенье — отказ; после 17:30 — «не успели»; после 18:00 — не обрабатываем
         if now.weekday() == 6:
             return SUNDAY_TEXT if order.is_order else None
-        if now.time() >= CLOSE_TIME:
+        if now.time() >= self.close_time(now.date()):
             return None
-        if now.time() >= self.send_time:
+        if now.time() >= self.send_time_for(now.date()):
             if not order.is_order:
                 return None
             who = f"{order.restaurant}: " if order.restaurant else ""
@@ -184,7 +200,8 @@ class OrderService:
         return self.st.get_setting("evening_done") == now.date().isoformat()
 
     def evening_due(self, now: datetime) -> bool:
-        return (now.weekday() != 6 and EVENING_CHECK <= now.time() < self.send_time
+        return (now.weekday() != 6
+                and self.evening_time(now.date()) <= now.time() < self.send_time_for(now.date())
                 and not self.evening_done(now))
 
     def mark_evening_done(self, now: datetime) -> None:
@@ -240,7 +257,7 @@ class OrderService:
             return "⚠️ Этот заказ уже отправлен поставщику, исправление не попало в файл. Напишите оператору."
         if value <= 0 or value > MAX_KG:
             return "⚠️ Странное количество. Напишите число в кг, например 0,2."
-        if now.weekday() == 6 or now.time() >= self.send_time:
+        if now.weekday() == 6 or now.time() >= self.send_time_for(now.date()):
             return LATE_TEXT.format(who=f"{restaurant}: ")
         self.st.upsert_item(batch, restaurant, product, value, message_id, user_id, now)
         self.st.drop_nuance(batch, restaurant, product)

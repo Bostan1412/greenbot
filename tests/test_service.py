@@ -146,6 +146,19 @@ def test_evening_questions_and_no_order():
     assert "уже отправлен" in text, text
 
 
+def test_saturday_short_day():
+    s = make_service(confirm_all=False)
+    s.st.current_batch(at(19, 9, 0))                         # 19.12 — суббота
+    assert s.handle_message(-100, 1, 1, "Бон Пойтахт\nМята 5 пуч", at(19, 12, 0)) is None
+    assert not s.evening_due(at(19, 16, 29)) and s.evening_due(at(19, 16, 30))
+    assert not s.should_send_now(at(19, 16, 59)) and s.should_send_now(at(19, 17, 0))
+    s.send_batch(at(19, 17, 0))
+    assert "не успели" in s.handle_message(-100, 2, 1, "Бон Атлас\nМикс 2 кг", at(19, 17, 10))
+    assert s.handle_message(-100, 3, 1, "Бон Атлас\nМикс 2 кг", at(19, 17, 30)) is None
+    # в будни — как раньше
+    assert s.send_time_for(date(2026, 12, 18)) == time(17, 30) and s.close_time(date(2026, 12, 18)) == time(18, 0)
+
+
 def test_delivery_dates():
     assert delivery_dates(date(2026, 12, 11)) == [date(2026, 12, 12), date(2026, 12, 13)]   # пт
     assert delivery_dates(date(2026, 12, 12)) == [date(2026, 12, 14)]                       # сб
@@ -189,7 +202,7 @@ def test_full_day_and_file():
     assert "не успели" in s.handle_message(-100, 98, 1, "Усман Насыр\nМикс салат 1 кг", at(11, 17, 50))
     assert s.handle_message(-100, 99, 1, "Усман Насыр\nМикс салат 1 кг", at(11, 18, 0)) is None
     r = s.handle_message(-100, 100, 1, "Усман Насыр\nМикс салат 1 кг", at(12, 9, 0))
-    assert "сегодня в 17:30" in r and "14.12" in r, r
+    assert "сегодня в 17:00" in r and "14.12" in r, r   # суббота — 17:00
     assert s.summary_text(at(12, 9, 1)).count("•") == 1
 
 

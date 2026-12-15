@@ -16,7 +16,7 @@ from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, 
 
 from .excel import read_template
 from .parser import only_number
-from .service import CLOSE_TIME, OrderService, Outgoing
+from .service import OrderService, Outgoing
 from .storage import Storage
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -129,7 +129,7 @@ async def bind_group(bot, chat_id: int, title: str | None) -> None:
         note = " Заказы из прежней группы сброшены." if n else ""
     log.info("Привязан к группе%s", note)
     await bot.send_message(chat_id, "✅ Готово: собираю заказы зелени в этой группе. "
-                                    f"Файл поставщику — пн–сб в {SEND_TIME:%H:%M}.")
+                                    f"Файл поставщику — пн–пт в {SEND_TIME:%H:%M}, в субботу в 17:00.")
 
 
 async def on_my_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -279,7 +279,7 @@ def should_stop(t: datetime) -> bool:
     и не позже чем через 5 ч 50 мин после старта (GitHub обрывает запуск через 6 часов)."""
     if t.time() >= HARD_STOP or t - RUN_STARTED >= timedelta(hours=5, minutes=50):
         return True
-    if t.time() < CLOSE_TIME:
+    if t.time() < service.close_time(t.date()):
         return False
     return service.sent_today(t) or t.weekday() == 6
 
@@ -290,9 +290,9 @@ def short_pass_now(t: datetime) -> bool:
     до отправки работаем, только если до неё (плюс 10 минут) не больше 5 ч 50 мин (с 11:50)."""
     if RUN_MODE != "actions":
         return False
-    if t.weekday() == 6 or service.sent_today(t) or t.time() >= CLOSE_TIME:
+    if t.weekday() == 6 or service.sent_today(t) or t.time() >= service.close_time(t.date()):
         return True
-    send_at = datetime.combine(t.date(), SEND_TIME, tzinfo=TZ)
+    send_at = datetime.combine(t.date(), service.send_time_for(t.date()), tzinfo=TZ)
     return t < send_at + timedelta(minutes=10) - timedelta(hours=5, minutes=50)
 
 
