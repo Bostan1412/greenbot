@@ -109,6 +109,13 @@ class Storage:
             )
             self.db.commit()
 
+    def delete_item(self, batch_id: int, restaurant: str, product: str, message_id: int) -> None:
+        """Удалить позицию, если она пришла из этого сообщения (а не из более позднего)."""
+        with self.lock:
+            self.db.execute("DELETE FROM orders WHERE batch_id=? AND restaurant=? AND product=? AND message_id=?",
+                            (batch_id, restaurant, product, message_id))
+            self.db.commit()
+
     def delete_message_items(self, batch_id: int, message_id: int) -> None:
         with self.lock:
             self.db.execute("DELETE FROM orders WHERE batch_id=? AND message_id=?", (batch_id, message_id))
@@ -119,9 +126,10 @@ class Storage:
     def add_nuance(self, batch_id, chat_id, message_id, user_id, restaurant, product, raw, kind,
                    rule_kg, alt_kg) -> int:
         with self.lock:
-            # новая строка по той же позиции заменяет старый вопрос
-            self.db.execute("DELETE FROM nuances WHERE batch_id=? AND restaurant=? AND product=? AND resolved=0",
-                            (batch_id, restaurant, product))
+            # новая строка по той же позиции заменяет старый вопрос («?» — незнакомые строки, их не заменяем)
+            if product != "?":
+                self.db.execute("DELETE FROM nuances WHERE batch_id=? AND restaurant=? AND product=? AND resolved=0",
+                                (batch_id, restaurant, product))
             cur = self.db.execute(
                 """INSERT INTO nuances (batch_id, chat_id, message_id, user_id, restaurant, product, raw, kind,
                                         rule_kg, alt_kg) VALUES (?,?,?,?,?,?,?,?,?,?)""",

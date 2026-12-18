@@ -1,6 +1,7 @@
 """Логика бота без привязки к Telegram — так её проще проверять тестами."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -18,6 +19,8 @@ SATURDAY_SEND = time(17, 0)
 SUNDAY_TEXT = "⛔ В воскресенье заказы не принимаются. Оформите заказ в понедельник."
 LATE_TEXT = "⛔ {who}Заказ уже сформирован, вы не успели. Оформите свой заказ на завтра повторно."
 PRODUCT_ORDER = ["mix", "iceberg", "celery", "mint"]
+IMMEDIATE = ("typo", "unknown")   # эти вопросы бот задаёт сразу, остальные — в 17:00
+log = logging.getLogger("greenbot")
 
 
 def delivery_dates(send_day: date) -> list[date]:
@@ -160,13 +163,22 @@ class OrderService:
         for it in order.items:
             self.st.upsert_item(batch, restaurant, it.product, it.kg, message_id, user_id, now)
             if it.nuance:
-                # пучки / «0,2 гр»: в файл идёт значение по правилу, а в 17:00 бот уточнит
+                # пучки / «0,2 гр»: в файл идёт значение по правилу, а в 17:00 бот уточнит;
+                # опечатка: в файл идёт угаданная позиция, бот сразу спрашивает с кнопками
                 self.st.add_nuance(batch, chat_id, message_id, user_id, restaurant, it.product, it.raw,
                                    it.nuance, it.kg, it.alt_kg)
-                if self.evening_done(now):
-                    self.ask_now = True       # 17:00 уже прошло — спросить сразу
+                if it.nuance in IMMEDIATE or self.evening_done(now):
+                    self.ask_now = True
             else:
                 self.st.drop_nuance(batch, restaurant, it.product)
+        for raw, kg in order.unknown_lines:
+            # «Помидор 2»: позиция не распознана — в файл не идёт, бот сразу спрашивает, что это
+            self.st.add_nuance(batch, chat_id, message_id, user_id, restaurant, "?", raw, "unknown", kg, None)
+            self.ask_now = True
+        log.info("Заказ: %s%s (сообщение %s%s): %s%s", restaurant, " — по отправителю" if guessed else "",
+                 message_id, ", исправлено" if edited else "",
+                 ", ".join(f"{i.product} {fmt(i.kg)}" + (f" [{i.nuance}]" if i.nuance else "") for i in order.items),
+                 f"; не распознано строк: {len(order.unknown_lines)}" if order.unknown_lines else "")
         self.st.remember_message(chat_id, message_id, batch, restaurant)
         if not guessed:
             self.st.set_sender(user_id, restaurant)
@@ -215,9 +227,30 @@ class OrderService:
         return "⏰ Нет заказа: " + ", ".join(m.strip() for m in missing) + ". Когда ожидать?"
 
     def questions(self, now: datetime) -> list[dict]:
-        """Неуточнённые пучки/граммы текущей партии: текст вопроса и кнопки."""
+        """Незаданные вопросы текущей партии: текст и кнопки.
+        Опечатки — сразу; пучки/граммы — только с 17:00 (после вечерней проверки)."""
         out = []
+        evening = self.evening_done(now) or now.time() >= self.evening_time(now.date())
         for n in self.st.unasked_nuances(self.st.current_batch(now)):
+            if not evening and n["kind"] not in IMMEDIATE:
+                continue
+            if n["kind"] in IMMEDIATE:
+                if n["kind"] == "typo":
+                    guess = PRODUCT_TITLES[n["product"]]
+                    text = (f"❓ {n['restaurant']}: «{n['raw']}» — не понял позицию. "
+                            f"Это {guess.lower()}, {fmt(n['rule_kg'])} кг?")
+                    buttons = [(f"✅ {guess} {fmt(n['rule_kg'])} кг", f"nz:{n['id']}:r")]
+                else:
+                    text = (f"❓ {n['restaurant']}: «{n['raw']}» — не понял позицию. "
+                            f"Выберите, что это ({fmt(n['rule_kg'])} кг):")
+                    buttons = []
+                for p in PRODUCT_ORDER:
+                    if p != n["product"]:
+                        buttons.append((f"{PRODUCT_TITLES[p]} {fmt(n['rule_kg'])} кг", f"nz:{n['id']}:p-{p}"))
+                buttons.append(("❌ Не заказывать", f"nz:{n['id']}:x"))
+                out.append({"id": n["id"], "chat_id": n["chat_id"], "message_id": n["message_id"],
+                            "text": text, "buttons": buttons})
+                continue
             title = PRODUCT_TITLES[n["product"]]
             if n["kind"] == "bunch":
                 count = n["alt_kg"]
@@ -238,9 +271,24 @@ class OrderService:
         n = self.st.get_nuance(nuance_id)
         if n is None:
             return "Вопрос устарел.", None
-        title = PRODUCT_TITLES[n["product"]]
         if self.st.is_batch_sent(n["batch_id"]):
             return f"⚠️ {n['restaurant']}: заказ уже отправлен поставщику, изменить нельзя.", None
+        if n["resolved"]:
+            return "Уже отвечено.", None
+        if n["kind"] in IMMEDIATE:
+            # опечатка / незнакомая позиция: выбор позиции кнопкой
+            if n["kind"] == "typo" and choice != "r":
+                self.st.delete_item(n["batch_id"], n["restaurant"], n["product"], n["message_id"])
+            self.st.mark_nuance(nuance_id, resolved=True)
+            if choice == "x":
+                return f"❌ {n['restaurant']}: «{n['raw']}» — не заказываем.", None
+            product = n["product"] if choice == "r" else choice.split("-", 1)[1]
+            if product not in PRODUCT_TITLES:
+                return "Вопрос устарел.", None
+            self.st.upsert_item(n["batch_id"], n["restaurant"], product, n["rule_kg"], n["message_id"],
+                                n["user_id"], now)
+            return f"✅ {n['restaurant']}: {PRODUCT_TITLES[product]} — {fmt(n['rule_kg'])} кг, принято.", None
+        title = PRODUCT_TITLES[n["product"]]
         if choice == "o":
             return (f"✏️ {n['restaurant']}: «{n['raw']}» — пришлите количество {title.lower()} в кг "
                     "одним числом (например 0,4).", f"{n['batch_id']}|{n['restaurant']}|{n['product']}")

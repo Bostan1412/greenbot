@@ -243,3 +243,41 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_typo_and_unknown_product():
+    s = make_service(confirm_all=False)
+    s.st.current_batch(at(14, 9, 0))
+    # опечатка «Айсьерг»: позиция угадана, вопрос задаётся сразу (не ждёт 17:00)
+    assert s.handle_message(-100, 1, 1, "Бон глобус\n19.12.2026\n\nМикс салат 1,8\nАйсьерг 1,5\nМята 0,2",
+                            at(14, 15, 6)) is None
+    assert s.ask_now
+    batch = s.st.current_batch(at(14, 15, 7))
+    assert s.st.batch_orders(batch)["Глобус"] == {"mix": 1.8, "mint": 0.2, "iceberg": 1.5}
+    qs = s.questions(at(14, 15, 7))
+    assert len(qs) == 1 and "Айсьерг 1,5" in qs[0]["text"] and qs[0]["message_id"] == 1
+    labels = [b[0] for b in qs[0]["buttons"]]
+    assert labels[0] == "✅ Айсберг 1,5 кг" and labels[-1] == "❌ Не заказывать" and len(labels) == 5
+    # выбрал другую позицию — угаданная убирается
+    nid = qs[0]["id"]
+    text, _ = s.resolve_nuance(nid, "p-celery", at(14, 15, 8))
+    assert text.startswith("✅ Глобус: Сельдерей — 1,5 кг")
+    assert s.st.batch_orders(batch)["Глобус"] == {"mix": 1.8, "mint": 0.2, "celery": 1.5}
+    assert s.resolve_nuance(nid, "r", at(14, 15, 9))[0] == "Уже отвечено."
+    # незнакомая позиция: в файл не идёт, бот спрашивает
+    assert s.handle_message(-100, 2, 2, "Бон Ривера\nМикс 2\nПомидор 3", at(14, 15, 10)) is None
+    qs = s.questions(at(14, 15, 11))
+    assert len(qs) == 1 and "Помидор 3" in qs[0]["text"] and len(qs[0]["buttons"]) == 5
+    assert s.st.batch_orders(batch)["Ривера"] == {"mix": 2.0}
+    s.st.mark_nuance(qs[0]["id"], asked=True)
+    assert s.resolve_nuance(qs[0]["id"], "x", at(14, 15, 12))[0].startswith("❌ Ривера")
+    assert s.st.batch_orders(batch)["Ривера"] == {"mix": 2.0}
+    # пучки до 17:00 по-прежнему не спрашиваются
+    s.handle_message(-100, 3, 3, "Бон Навои\nМята 5 пуч", at(14, 15, 20))
+    assert s.questions(at(14, 15, 21)) == []
+    # «не заказывать» при опечатке убирает угаданную позицию
+    s.handle_message(-100, 4, 4, "Бон Атлас\nСаладмикс 1", at(14, 15, 30))
+    q = [q for q in s.questions(at(14, 15, 31))][0]
+    assert s.st.batch_orders(batch)["Атлас"] == {"mix": 1.0}
+    s.resolve_nuance(q["id"], "x", at(14, 15, 32))
+    assert "Атлас" not in s.st.batch_orders(batch)

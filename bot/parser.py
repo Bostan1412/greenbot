@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass, field
 
@@ -37,10 +38,10 @@ def translit(text: str) -> str:
 # --------------------------------------------------------------------------
 # Ключ позиции -> регулярка по транслиту
 PRODUCTS: dict[str, re.Pattern] = {
-    "mix": re.compile(r"\bmi(?:ks|x|sk|kc)|\bsalat\s*mi"),
-    "iceberg": re.compile(r"\ba[iy]?[sz]+ber[gk]|\bkapust|\biceberg"),
+    "mix": re.compile(r"\bmi(?:ks|x|sk|kc)|\bmi(?:ka?|ke)\s+salat|\bmuks|\bsalat\s*mi"),
+    "iceberg": re.compile(r"\ba[iy]?[sz]+\s?ber[gk]|\bkapust|\biceberg"),
     "celery": re.compile(r"\bs[ei]l+[d]|\bsel'?der|\bsellery"),
-    "mint": re.compile(r"\b(?:myat|miyat|mutat|mayat|miyta|yalpiz|mint)"),
+    "mint": re.compile(r"\b(?:myat|myta|miyat|mutat|mayat|miyta|yalpiz|mint)"),
 }
 
 PRODUCT_TITLES = {
@@ -55,6 +56,35 @@ PACK_KG = {"mix": 0.3, "iceberg": 0.5, "celery": 0.1, "mint": 0.2}
 
 # Больше этого на одну позицию — скорее опечатка («мята 200гр»), бот попросит уточнить
 MAX_KG = 50
+
+# Опечатки в названии позиции («Айсьерг 1,5»): похожесть слова на эти написания
+FUZZY_WORDS: dict[str, list[str]] = {
+    "mix": ["miks", "mix", "miksalat", "salat"],
+    "iceberg": ["aysberg", "ayzberg", "aysberk", "ayzberk", "iceberg"],
+    "celery": ["selderey", "seldirey", "selder", "sellery"],
+    "mint": ["myata", "myatta", "yalpiz", "mint"],
+}
+FUZZY_MIN = 0.6
+# слова, которые не бывают названием позиции
+_NOT_PRODUCT = {"bon", "zakaz", "zakazi", "kg", "kilo", "gr", "gramm", "sht", "dona", "puchok", "pucha",
+                "ta", "na", "dlya", "data", "sana", "ertaga", "zavtra", "segodnya", "itogo", "jami", "vsego"}
+_DAY_MONTH = re.compile(r"\b(?:[1-9]|[12]\d|3[01])[./](?:0[1-9]|1[0-2])\b")   # «19.12» — дата, не кг
+
+
+def guess_product(line_tr: str) -> str | None:
+    """Позиция, на которую похоже слово с опечаткой, или None."""
+    best, best_key = 0.0, None
+    for word in re.findall(r"[a-z']+", line_tr):
+        word = word.replace("'", "")
+        if len(word) < 4 or word in _NOT_PRODUCT:
+            continue
+        for key, variants in FUZZY_WORDS.items():
+            for v in variants:
+                r = difflib.SequenceMatcher(None, word, v).ratio()
+                if r > best:
+                    best, best_key = r, key
+    return best_key if best >= FUZZY_MIN else None
+
 
 _ONLY_NUMBER = re.compile(r"^\s*(\d+(?:[.,]\d+)?)\s*\S{0,10}\s*$")
 
@@ -155,7 +185,8 @@ class ParsedLine:
     kg: float
     raw: str
     note: str = ""
-    nuance: str | None = None     # "bunch" (пучки/штуки) или "gram" («0,2 гр») — бот уточнит в 17:00
+    nuance: str | None = None     # "bunch" (пучки/штуки) или "gram" («0,2 гр») — бот уточнит в 17:00;
+                                  # "typo" (позиция угадана по опечатке) — бот спросит сразу
     alt_kg: float | None = None   # другое возможное прочтение (для кнопки)
 
 
@@ -166,6 +197,7 @@ class ParsedOrder:
     items: list[ParsedLine] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)   # строки, которые не удалось понять
     problem_products: list[str] = field(default_factory=list)   # их позиции (для исправления ответом)
+    unknown_lines: list[tuple[str, float]] = field(default_factory=list)   # «Помидор 2» — бот спросит, что это
 
     @property
     def restaurant(self) -> str | None:
@@ -174,7 +206,7 @@ class ParsedOrder:
     @property
     def is_order(self) -> bool:
         """Похоже ли сообщение на заказ (есть хоть одна позиция)."""
-        return bool(self.items) or bool(self.problems and self.restaurants)
+        return bool(self.items) or bool((self.problems or self.unknown_lines) and self.restaurants)
 
 
 def _parse_qty(product: str, line_tr: str, start: int, end: int):
@@ -212,6 +244,7 @@ def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
     order.restaurants, order.unknown_restaurants = matcher.find(text_tr)
 
     seen: dict[str, ParsedLine] = {}
+    unrecognized: list[tuple[str, str]] = []   # (строка, транслит) — число есть, позиция не распознана
     no_qty: list[tuple[str, str]] = []   # строки с позицией, но без числа
     bad: list[tuple[str, str]] = []      # строки с нереальным количеством
     for raw_line in lines:
@@ -224,7 +257,13 @@ def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
             m = rx.search(line_tr)
             if m and (hit is None or m.start() < hit[1].start()):
                 hit = (key, m)
-        if not hit or len(line_tr.split()) > 7:   # длинная фраза — это разговор, не позиция
+        if len(line_tr.split()) > 7:   # длинная фраза — это разговор, не позиция
+            continue
+        if not hit:
+            clean = re.sub(r"@\S+", " ", line_tr).strip()   # упоминания «@username»
+            if ("[" not in clean and not re.search(r"foto|media|fayl|ulits|ulic|kvart|katart|\bdom\b|\buy\b", clean)
+                    and len(clean.split()) <= 4 and _NUM.search(clean)):
+                unrecognized.append((raw_line.strip(), clean))
             continue
         key, m = hit
         kg, note, nuance, alt = _parse_qty(key, line_tr, m.start(), m.end())
@@ -235,7 +274,24 @@ def parse_message(text: str, matcher: RestaurantMatcher) -> ParsedOrder:
             bad.append((key, f"«{raw_line.strip()}» — странное количество, укажите в кг"))
             continue
         seen[key] = ParsedLine(key, kg, raw_line.strip(), note, nuance, alt)   # повтор позиции — берём последнюю
+    # строки с числом, где позиция не распознана: опечатка («Айсьерг 1,5») или что-то незнакомое
+    for raw, line_tr in unrecognized:
+        if _DAY_MONTH.search(line_tr) or matcher.find(line_tr)[0] or matcher.find(line_tr)[1]:
+            continue   # дата или название кофейни
+        if not re.search(r"[a-z]{3,}", line_tr):
+            continue   # одно число без слов
+        m = _NUM.search(line_tr)
+        kg, _, _, _ = _parse_qty("", line_tr, m.start(), m.start())
+        if kg is None or kg <= 0 or kg > MAX_KG:
+            continue
+        key = guess_product(line_tr)
+        if key and key not in seen:
+            seen[key] = ParsedLine(key, kg, raw, "", "typo", None)
+        elif not key:
+            order.unknown_lines.append((raw, kg))
     order.items = list(seen.values())
+    if not order.items and not order.restaurants:
+        order.unknown_lines = []   # без кофейни и позиций — это разговор
     # строка без числа — проблема только внутри заказа; иначе это разговор («из микс салата вышел…»)
     issues = (no_qty if order.items else []) + bad
     order.problems = [txt for _, txt in issues]
