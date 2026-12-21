@@ -66,7 +66,7 @@ FUZZY_WORDS: dict[str, list[str]] = {
 }
 FUZZY_MIN = 0.6
 # слова, которые не бывают названием позиции
-_NOT_PRODUCT = {"bon", "zakaz", "zakazi", "kg", "kilo", "gr", "gramm", "sht", "dona", "puchok", "pucha",
+_NOT_PRODUCT = {"bon", "zakaz", "zakazi", "kg", "kilo", "gr", "gramm", "sht", "dona", "puchok", "pucha", "upak",
                 "ta", "na", "dlya", "data", "sana", "ertaga", "zavtra", "segodnya", "itogo", "jami", "vsego"}
 _DAY_MONTH = re.compile(r"\b(?:[1-9]|[12]\d|3[01])[./](?:0[1-9]|1[0-2])\b")   # «19.12» — дата, не кг
 
@@ -99,6 +99,8 @@ _GRAMS = re.compile(r"^\s*-?\s*g")   # «гр», «gr», «г», «gramm» (по
 # пучки и штуки: «пучок», «пуч», «puchok», «шт», «sht», «2ta», «dona» — 1 пучок = BUNCH_KG
 _BUNCH = re.compile(r"^\s*-?\s*(?:puch|push|pu4|bog'?|sht|dona|ta\b)")
 BUNCH_KG = 0.2
+# упаковки: «упак», «упаковка», «пачка», «пакет», «квант» — 1 упаковка = вес упаковки позиции (PACK_KG)
+_PACK = re.compile(r"^\s*-?\s*(?:upak|upk|pach|paket|kvant)")
 _DATE = re.compile(r"\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b")
 
 
@@ -225,6 +227,8 @@ def _parse_qty(product: str, line_tr: str, start: int, end: int):
     if not m:
         return None, "не указано количество", None, None
     value = float(m.group(1).replace(",", "."))
+    if _PACK.match(tail) and product in PACK_KG:
+        return round(value * PACK_KG[product], 3), "", None, None
     if _BUNCH.match(tail):
         return round(value * BUNCH_KG, 3), "", "bunch", round(value, 3)
     if _GRAMS.match(tail):

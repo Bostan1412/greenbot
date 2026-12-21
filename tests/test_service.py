@@ -35,7 +35,7 @@ def test_parser_variants():
             ("Чехова", {"mix": 9, "mint": 0.8, "celery": 0.2}),
         "Bon Atlas chilonzor\nMiks salat 6kg\nAysberg 4kg": ("Атлас", {"mix": 6, "iceberg": 4}),
         "Бон ТБС\nАйзберк 3кг\nМикс салат\xa0\xa0\xa03.кг\xa0": ("TBC", {"iceberg": 3, "mix": 3}),
-        "Бон Пойтахт\nМикс салат 2 кг\nМята 1 упак": ("Пойтахт", {"mix": 2, "mint": 1}),
+        "Бон Пойтахт\nМикс салат 2 кг\nМята 1 упак": ("Пойтахт", {"mix": 2, "mint": 0.2}),
         "Bon status\nMiks salat 2kg\nSeldr 2ta": ("Статус", {"mix": 2, "celery": 0.4}),
         "Бон Пойтахт\nМята 5 пуч\nAysberg 3 dona": ("Пойтахт", {"mint": 1, "iceberg": 0.6}),
         "Bon status\nMyata 3 puchok\nSeldr 2 sht": ("Статус", {"mint": 0.6, "celery": 0.4}),
@@ -281,3 +281,13 @@ def test_typo_and_unknown_product():
     assert s.st.batch_orders(batch)["Атлас"] == {"mix": 1.0}
     s.resolve_nuance(q["id"], "x", at(14, 15, 32))
     assert "Атлас" not in s.st.batch_orders(batch)
+
+
+def test_packs_unit():
+    from bot.parser import RestaurantMatcher, parse_message
+    m = RestaurantMatcher(["Пойтахт"])
+    o = parse_message("Бон Пойтахт\n\nМикс салат 0,9 кг\nАйсберг 1,5 кг\nМята 1 упак", m)
+    assert {i.product: (i.kg, i.nuance) for i in o.items} == {"mix": (0.9, None), "iceberg": (1.5, None),
+                                                              "mint": (0.2, None)}
+    o = parse_message("Бон Пойтахт\nМикс 2 упаковки\nАйсберг 3 пачки", m)
+    assert {i.product: i.kg for i in o.items} == {"mix": 0.6, "iceberg": 1.5}
