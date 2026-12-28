@@ -19,6 +19,8 @@ SATURDAY_SEND = time(17, 0)
 SUNDAY_TEXT = "⛔ В воскресенье заказы не принимаются. Оформите заказ в понедельник."
 LATE_TEXT = "⛔ {who}Заказ уже сформирован, вы не успели. Оформите свой заказ на завтра повторно."
 PRODUCT_ORDER = ["mix", "iceberg", "celery", "mint"]
+# кофейни, которые не попадают в список «Нет заказа» (зелень им возит другой поставщик)
+NO_REMINDER = {"ЦС Бектемир"}
 IMMEDIATE = ("typo", "unknown")   # эти вопросы бот задаёт сразу, остальные — в 17:00
 log = logging.getLogger("greenbot")
 
@@ -252,7 +254,8 @@ class OrderService:
 
     def no_order_text(self, now: datetime) -> str | None:
         orders = self.st.batch_orders(self.st.current_batch(now))
-        missing = [r for r in self.tpl.restaurant_names if r not in orders]
+        missing = [r for r in self.tpl.restaurant_names
+                   if r not in orders and r.strip() not in NO_REMINDER]
         if not missing:
             return None
         return "⏰ Нет заказа: " + ", ".join(m.strip() for m in missing) + ". Когда ожидать?"
@@ -360,7 +363,8 @@ class OrderService:
                     parts.append(f"{PRODUCT_TITLES[p]} {fmt(items[p])}")
                     totals[p] += items[p]
             lines.append(f"• {rest}: " + ", ".join(parts))
-        missing = [r for r in self.tpl.restaurant_names if r not in orders]
+        missing = [r for r in self.tpl.restaurant_names
+                   if r not in orders and r.strip() not in NO_REMINDER]
         lines.append("")
         lines.append("Итого, кг: " + ", ".join(f"{PRODUCT_TITLES[p]} {fmt(totals[p])}" for p in PRODUCT_ORDER))
         if missing:

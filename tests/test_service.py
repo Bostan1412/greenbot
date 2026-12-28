@@ -121,6 +121,7 @@ def test_evening_questions_and_no_order():
     assert not s.evening_due(at(14, 16, 59)) and s.evening_due(at(14, 17, 0))
     no = s.no_order_text(at(14, 17, 0))
     assert no.startswith("⏰ Нет заказа: Ривера, Навои") and "Пойтахт" not in no and no.endswith("Когда ожидать?")
+    assert "Бектемир" not in no and "Чирчик" in no   # ЦС Бектемир — другой поставщик
     qs = s.questions(at(14, 17, 0))
     assert len(qs) == 2 and qs[0]["message_id"] == 1, qs
     assert "5 пучк. по 0,2 кг = 1 кг" in qs[0]["text"] and len(qs[0]["buttons"]) == 3
