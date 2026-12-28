@@ -16,7 +16,7 @@ from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, 
 
 from .excel import read_template
 from .parser import only_number
-from .service import OrderService, Outgoing
+from .service import OrderService, Outgoing, is_closed
 from .storage import Storage
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -281,7 +281,7 @@ def should_stop(t: datetime) -> bool:
         return True
     if t.time() < service.close_time(t.date()):
         return False
-    return service.sent_today(t) or t.weekday() == 6
+    return service.sent_today(t) or is_closed(t.date())
 
 
 def short_pass_now(t: datetime) -> bool:
@@ -290,7 +290,7 @@ def short_pass_now(t: datetime) -> bool:
     до отправки работаем, только если до неё (плюс 10 минут) не больше 5 ч 50 мин (с 11:50)."""
     if RUN_MODE != "actions":
         return False
-    if t.weekday() == 6 or service.sent_today(t) or t.time() >= service.close_time(t.date()):
+    if is_closed(t.date()) or service.sent_today(t) or t.time() >= service.close_time(t.date()):
         return True
     send_at = datetime.combine(t.date(), service.send_time_for(t.date()), tzinfo=TZ)
     return t < send_at + timedelta(minutes=10) - timedelta(hours=5, minutes=50)

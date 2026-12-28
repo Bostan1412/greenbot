@@ -291,3 +291,33 @@ def test_packs_unit():
                                                               "mint": (0.2, None)}
     o = parse_message("Бон Пойтахт\nМикс 2 упаковки\nАйсберг 3 пачки", m)
     assert {i.product: i.kg for i in o.items} == {"mix": 0.6, "iceberg": 1.5}
+
+
+def test_new_year_holidays():
+    from datetime import date
+    from bot.service import delivery_dates, is_closed
+    assert delivery_dates(date(2026, 12, 29)) == [date(2026, 12, 30)]
+    assert delivery_dates(date(2026, 12, 30)) == [date(2026, 12, 31), date(2027, 1, 1)]
+    assert delivery_dates(date(2026, 12, 31)) == [date(2027, 1, 2), date(2027, 1, 3)]
+    assert delivery_dates(date(2027, 1, 2)) == [date(2027, 1, 4)]
+    assert is_closed(date(2027, 1, 1)) and not is_closed(date(2026, 12, 31))
+    s = make_service(confirm_all=False)
+    tz = at(14, 9, 0).tzinfo
+    d = lambda y, m, dd, hh, mm: datetime(y, m, dd, hh, mm, tzinfo=tz)
+    # 31.12: двойной заказ, подпись на 02.01 и 03.01
+    s.st.current_batch(d(2026, 12, 31, 9, 0))
+    assert s.handle_message(-100, 1, 1, "Бон Ривера\nМикс 2", d(2026, 12, 31, 12, 0)) is None
+    assert s.should_send_now(d(2026, 12, 31, 17, 30))
+    out = s.send_batch(d(2026, 12, 31, 17, 30))
+    assert out.caption == "✅Заказы на 02.01.2027г и 03.01.2027г оформлены✅"
+    assert out.filename == "Green process 02.01.2027.xlsx"
+    # 01.01: заказы не принимаются, ни уточнений, ни отправки
+    txt = s.handle_message(-100, 2, 1, "Бон Ривера\nМикс 2", d(2027, 1, 1, 12, 0))
+    assert txt == "⛔ 1 января заказы не принимаются (праздник). Оформите заказ 2 января (на 4 января)."
+    assert not s.evening_due(d(2027, 1, 1, 17, 0)) and not s.should_send_now(d(2027, 1, 1, 17, 30))
+    assert s.handle_message(-100, 3, 1, "С Новым годом!", d(2027, 1, 1, 12, 0)) is None
+    # 02.01 (сб): обычная суббота, файл в 17:00 на 04.01
+    s.st.current_batch(d(2027, 1, 2, 9, 0))
+    s.handle_message(-100, 4, 1, "Бон Ривера\nМикс 1", d(2027, 1, 2, 12, 0))
+    assert s.should_send_now(d(2027, 1, 2, 17, 0))
+    assert s.send_batch(d(2027, 1, 2, 17, 0)).caption == "✅Заказы на 04.01.2027г оформлены✅"

@@ -23,8 +23,28 @@ IMMEDIATE = ("typo", "unknown")   # эти вопросы бот задаёт с
 log = logging.getLogger("greenbot")
 
 
+# Праздничный график поставщика (Новый год 2027):
+# 30.12 — заказ на 31.12 и 01.01; 31.12 — двойной заказ на 02.01 и 03.01;
+# 01.01 — заказы не принимаются; 02.01 (сб) — заказ на 04.01 (по обычному субботнему правилу).
+HOLIDAY_DELIVERY: dict[date, list[date]] = {
+    date(2026, 12, 30): [date(2026, 12, 31), date(2027, 1, 1)],
+    date(2026, 12, 31): [date(2027, 1, 2), date(2027, 1, 3)],
+}
+CLOSED_DAYS: set[date] = {date(2027, 1, 1)}   # кроме воскресений
+HOLIDAY_TEXT = "⛔ {day} заказы не принимаются (праздник). Оформите заказ {next}."
+MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
+          "октября", "ноября", "декабря"]
+
+
+def is_closed(day: date) -> bool:
+    """В этот день заказы не принимаются и файл не отправляется."""
+    return day.weekday() == 6 or day in CLOSED_DAYS
+
+
 def delivery_dates(send_day: date) -> list[date]:
-    """Пт → сб и вс; сб → пн; остальные дни → следующий день."""
+    """Пт → сб и вс; сб → пн; остальные дни → следующий день; праздники — по HOLIDAY_DELIVERY."""
+    if send_day in HOLIDAY_DELIVERY:
+        return HOLIDAY_DELIVERY[send_day]
     wd = send_day.weekday()
     if wd == 4:
         return [send_day + timedelta(days=1), send_day + timedelta(days=2)]
@@ -81,7 +101,7 @@ class OrderService:
         d = now.date()
         for i in range(0, 8):
             day = d + timedelta(days=i)
-            if day.weekday() == 6:      # воскресенье — поставщик не работает
+            if is_closed(day):          # воскресенье или праздник — поставщик не работает
                 continue
             at = datetime.combine(day, self.send_time_for(day), tzinfo=now.tzinfo)
             if i == 0 and (now >= at or self.sent_today(now)):
@@ -91,7 +111,7 @@ class OrderService:
 
     def should_send_now(self, now: datetime) -> bool:
         """Для плановой отправки и для догоняющей после перезапуска."""
-        if now.weekday() == 6 or self.sent_today(now):
+        if is_closed(now.date()) or self.sent_today(now):
             return False
         at = datetime.combine(now.date(), self.send_time_for(now.date()), tzinfo=now.tzinfo)
         if not (at <= now <= at + timedelta(hours=3)):
@@ -100,6 +120,13 @@ class OrderService:
         # вечером, и слать пустой файл не нужно
         opened = self.st.open_batch_opened_at()
         return opened is not None and opened <= at
+
+    def holiday_text(self, now: datetime) -> str:
+        d = now.date()
+        nxt = self.next_send(now).date()
+        deliv = " и ".join(f"{x.day} {MONTHS[x.month - 1]}" for x in delivery_dates(nxt))
+        return HOLIDAY_TEXT.format(day=f"{d.day} {MONTHS[d.month - 1]}",
+                                   next=f"{nxt.day} {MONTHS[nxt.month - 1]} (на {deliv})")
 
     def _when_text(self, now: datetime) -> str:
         at = self.next_send(now)
@@ -118,8 +145,12 @@ class OrderService:
         order = parse_message(text, self.matcher)
 
         # окна приёма: в воскресенье — отказ; после 17:30 — «не успели»; после 18:00 — не обрабатываем
-        if now.weekday() == 6:
-            return SUNDAY_TEXT if order.is_order else None
+        if is_closed(now.date()):
+            if not order.is_order:
+                return None
+            if now.weekday() == 6:
+                return SUNDAY_TEXT
+            return self.holiday_text(now)
         if now.time() >= self.close_time(now.date()):
             return None
         if now.time() >= self.send_time_for(now.date()):
@@ -212,7 +243,7 @@ class OrderService:
         return self.st.get_setting("evening_done") == now.date().isoformat()
 
     def evening_due(self, now: datetime) -> bool:
-        return (now.weekday() != 6
+        return (not is_closed(now.date())
                 and self.evening_time(now.date()) <= now.time() < self.send_time_for(now.date())
                 and not self.evening_done(now))
 
@@ -305,7 +336,7 @@ class OrderService:
             return "⚠️ Этот заказ уже отправлен поставщику, исправление не попало в файл. Напишите оператору."
         if value <= 0 or value > MAX_KG:
             return "⚠️ Странное количество. Напишите число в кг, например 0,2."
-        if now.weekday() == 6 or now.time() >= self.send_time_for(now.date()):
+        if is_closed(now.date()) or now.time() >= self.send_time_for(now.date()):
             return LATE_TEXT.format(who=f"{restaurant}: ")
         self.st.upsert_item(batch, restaurant, product, value, message_id, user_id, now)
         self.st.drop_nuance(batch, restaurant, product)
