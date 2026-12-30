@@ -4,12 +4,14 @@ from __future__ import annotations
 import io
 import logging
 import os
+import time as _time
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.constants import ChatMemberStatus, ChatType
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, ContextTypes,
                           MessageHandler,
                           filters)
@@ -387,8 +389,18 @@ async def post_init(app: Application) -> None:
              group_id(), SEND_TIME.strftime("%H:%M"), TABLE_UNIT)
 
 
-def main() -> None:
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Сбои сети Telegram бывают; библиотека сама повторяет запросы — пишем коротко."""
+    err = context.error
+    if isinstance(err, NetworkError):
+        log.warning("Сбой сети Telegram: %s", err)
+    else:
+        log.error("Ошибка: %r", err, exc_info=err)
+
+
+def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app.add_error_handler(on_error)
     app.add_handler(CommandHandler(["start", "help"], cmd_help))
     app.add_handler(CommandHandler("chatid", cmd_chatid))
     app.add_handler(CommandHandler("bind", cmd_bind))
@@ -403,7 +415,20 @@ def main() -> None:
         & (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE),
         on_message,
     ))
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    return app
+
+
+def main() -> None:
+    # при старте Telegram иногда недоступен (httpx.ConnectError) — пробуем ещё раз, а не падаем
+    for attempt in range(1, 11):
+        try:
+            build_app().run_polling(allowed_updates=Update.ALL_TYPES, close_loop=False)
+            return
+        except (NetworkError, TimedOut) as e:
+            log.warning("Не удалось подключиться к Telegram (попытка %s): %s", attempt, e)
+            if attempt == 10:
+                raise
+            _time.sleep(30)
 
 
 if __name__ == "__main__":
